@@ -83,15 +83,23 @@ fn parse_query(q: &str) -> HashMap<String, String> {
 }
 
 fn open_browser(url: &str) {
-    let r = if cfg!(target_os = "windows") {
+    #[cfg(windows)]
+    let r = {
+        use std::os::windows::process::CommandExt;
+        // cmd.exe treats an unquoted `&` as a command separator, so a URL like
+        // `/?t=...&chip=...` gets truncated and `chip=...` is run as a second
+        // command ("'chip' is not recognized..."). raw_arg passes the already
+        // quoted command line through verbatim, so `start` receives the whole
+        // URL and the chip parameter is not lost.
         std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+            .arg("/C")
+            .raw_arg(format!("start \"\" \"{url}\""))
             .spawn()
-    } else if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).spawn()
     };
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
     if r.is_err() {
         eprintln!("could not open a browser; open the URL above manually");
     }
