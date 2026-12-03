@@ -5,12 +5,15 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use probe_rs::config::{add_target_from_yaml, MemoryRegion};
-use probe_rs::flashing::{download_file_with_options, BinOptions, DownloadOptions, Format};
+use probe_rs::flashing::{
+    download_file_with_options, BinOptions, DownloadOptions, FlashProgress, Format, ProgressEvent,
+};
 use probe_rs::probe::list::Lister;
 use probe_rs::{Core, MemoryInterface, Permissions, RegisterId, Session};
 
 mod detect;
 mod gui;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -355,7 +358,7 @@ pub(crate) fn open_session_retry(
 /// debug sequence; the memory map and flash algorithms are unchanged.
 fn clone_safe_alias(chip: &str) -> Option<String> {
     use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
 
     // Added families stay in probe-rs' global registry for the whole process; do not
     // add the same one twice (the GUI reconnects a lot).
@@ -727,19 +730,112 @@ pub(crate) fn diff_regions(dev: &[u8], new: &[u8], gap: usize) -> Vec<(usize, us
     v
 }
 
+#[derive(Default, Clone)]
+pub(crate) struct WriteStats {
+    pub total: u64,
+    pub erased: u64,
+    pub programmed: u64,
+}
+
+impl WriteStats {
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "erased {} bytes, programmed {}/{} bytes",
+            self.erased, self.programmed, self.total
+        )
+    }
+}
+
+/// Build a probe-rs progress reporter that prints how much is erased/programmed.
+/// The returned state can be read after a failure to report how far it got.
+pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats>>) {
+    let stats = Arc::new(Mutex::new(WriteStats {
+        total,
+        ..Default::default()
+    }));
+    let seen = stats.clone();
+    let progress = FlashProgress::new(move |event| {
+        let Ok(mut s) = seen.lock() else { return };
+        match event {
+            ProgressEvent::StartedErasing => {
+                eprintln!("  erase: starting ({} bytes queued)", s.total)
+            }
+            ProgressEvent::SectorErased { size, .. } => {
+                s.erased += size;
+                eprintln!("  erase: {} bytes done", s.erased);
+            }
+            ProgressEvent::FinishedErasing => {
+                eprintln!("  erase: finished, {} bytes", s.erased)
+            }
+            ProgressEvent::StartedProgramming { length } => {
+                s.total = length;
+                eprintln!("  program: starting, {length} bytes");
+            }
+            ProgressEvent::PageProgrammed { size, .. } => {
+                s.programmed += size as u64;
+                let before = s.programmed - size as u64;
+                // one line per 4 KiB boundary, plus the final line
+                if s.programmed / 4096 != before / 4096 || s.programmed >= s.total {
+                    eprintln!("  program: {}/{} bytes", s.programmed, s.total);
+                }
+            }
+            ProgressEvent::FinishedProgramming => {
+                eprintln!("  program: finished, {} bytes", s.programmed)
+            }
+            ProgressEvent::FailedErasing => {
+                eprintln!("  erase: FAILED after {} bytes", s.erased)
+            }
+            ProgressEvent::FailedProgramming => eprintln!(
+                "  program: FAILED after {}/{} bytes",
+                s.programmed, s.total
+            ),
+            ProgressEvent::DiagnosticMessage { message } => eprintln!("  algo: {message}"),
+            _ => {}
+        }
+    });
+    (progress, stats)
+}
+
+pub(crate) fn write_stats_text(stats: &Arc<Mutex<WriteStats>>) -> String {
+    stats
+        .lock()
+        .map(|s| s.summary())
+        .unwrap_or_else(|_| "progress unavailable".into())
+}
+
 pub(crate) fn write_regions(
     session: &mut Session,
     regions: &[(u64, &[u8])],
     run: bool,
 ) -> Result<()> {
+    let total: u64 = regions.iter().map(|(_, d)| d.len() as u64).sum();
+    eprintln!(
+        "write: {total} bytes in {} region(s)",
+        regions.len()
+    );
     let mut loader = session.target().flash_loader();
     for (a, d) in regions {
+        eprintln!(
+            "  region: {:#010x}..{:#010x} ({} bytes)",
+            *a,
+            *a + d.len() as u64,
+            d.len()
+        );
         loader.add_data(*a, d).with_context(|| format!("cannot program {:#x}..{:#x}: this chip definition has no flash there (generic cores cannot write flash; connect with a real chip name or a chip file)", a, *a + d.len() as u64))?;
     }
     let mut o = DownloadOptions::default();
     o.keep_unwritten_bytes = true; // read-modify-write the rest of each erased sector
     o.verify = true;
-    loader.commit(session, o).context("flash programming failed (generic cores have no flash algorithm - use a real --chip or --chip-file)")?;
+    let (progress, stats) = write_progress(total);
+    o.progress = Some(progress);
+    loader.commit(session, o).with_context(|| {
+        format!(
+            "flash programming failed ({}). If this is a generic core (Cortex-M0/M0+), it has no flash \
+             algorithm - use a real --chip or --chip-file",
+            write_stats_text(&stats)
+        )
+    })?;
+    eprintln!("write: done, {total} bytes verified");
     if run {
         session.core(0)?.reset()?;
     }
@@ -901,14 +997,19 @@ fn main() -> Result<()> {
                     skip: 0,
                 }),
             };
+            let file_size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            eprintln!("flash: {file} ({file_size} bytes on disk)");
             let mut o = DownloadOptions::default();
             o.do_chip_erase = *chip_erase;
             o.verify = true;
-            download_file_with_options(&mut session, file, fmt, o)?;
+            let (progress, stats) = write_progress(file_size);
+            o.progress = Some(progress);
+            download_file_with_options(&mut session, file, fmt, o)
+                .with_context(|| format!("flash programming failed ({})", write_stats_text(&stats)))?;
             if *run {
                 session.core(0)?.reset()?;
             }
-            println!("flashed + verified");
+            println!("flashed + verified ({})", write_stats_text(&stats));
             return Ok(());
         }
         Cmd::Edit {

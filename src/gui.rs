@@ -496,8 +496,10 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 .unwrap_or_else(|| "fw.bin".into())
                 .to_lowercase();
             let ext = name.rsplit('.').next().unwrap_or("bin").to_string();
+            let size = body.len() as u64;
             let tmp = std::env::temp_dir().join(format!("swdpoke_upload.{ext}"));
             std::fs::write(&tmp, &body)?;
+            eprintln!("flash: {} ({size} bytes uploaded)", tmp.display());
             s.core(0)?.halt(T).ok();
             let fmt = match ext.as_str() {
                 "elf" => Format::Elf,
@@ -510,12 +512,20 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
             let mut o = DownloadOptions::default();
             o.verify = true;
             o.do_chip_erase = flag("chip_erase");
-            download_file_with_options(s, &tmp, fmt, o)
-                .context("programming failed (generic cores have no flash algorithm)")?;
+            let (progress, stats) = crate::write_progress(size);
+            o.progress = Some(progress);
+            download_file_with_options(s, &tmp, fmt, o).with_context(|| {
+                format!(
+                    "programming {size} bytes failed ({})",
+                    crate::write_stats_text(&stats)
+                )
+            })?;
             if flag("run") {
                 s.core(0)?.reset()?;
             }
-            Ok(Reply::Json(json!({ "message": "programmed and verified" })))
+            Ok(Reply::Json(json!({
+                "message": format!("programmed and verified {size} bytes ({})", crate::write_stats_text(&stats))
+            })))
         }
         "/api/patch" => {
             let a = num("addr")?;
