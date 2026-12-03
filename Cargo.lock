@@ -1476,6 +1476,7 @@ dependencies = [
  "hex",
  "probe-rs",
  "serde_json",
+ "serde_yaml",
  "tiny_http",
 ]
 

@@ -1,0 +1,57 @@
+# Hitenx TM32F01765P6 - Cortex-M0, 64 KB eflash, 10 KB SRAM
+# The F017 DFP is not published. The flash algorithm below is the vendor's
+# TM32G05x_64.FLM from Hitenx.TM32G(M)05x_DFP.1.0.3 (same vendor, same
+# 64 KB / 1 KB page / 32-bit-word flash geometry).
+# Verify the FLASH block at 0x40022000 responds before the first erase/write.
+name: TM32F01765P6
+generated_from_pack: false
+pack_file_release: "G05x_DFP_1.0.3 (algorithm borrowed)"
+variants:
+- name: TM32F01765P6
+  cores:
+  - name: main
+    type: armv6m
+    core_access_options: !Arm
+      ap: 0
+      psel: 0
+  memory_map:
+  - !Ram
+    name: IRAM1
+    range:
+      start: 0x20000000
+      end: 0x20002800
+    cores:
+    - main
+  - !Nvm
+    name: IROM1
+    range:
+      start: 0x8000000
+      end: 0x8010000
+    is_boot_memory: true
+    cores:
+    - main
+  flash_algorithms:
+  - tm32g05x_64
+
+flash_algorithms:
+- name: tm32g05x_64
+  description: TM32G05x 64kB Flash
+  default: true
+  instructions: crZVSlVJimBVSopgAOAAvwpp0gP71FNKSkQQYE9IQDCAaRNGQAfADggzGFhQYEhqwAYI1E1ITEkBYEkQAWAGIUFgS0mBYAAgcEdESEFpggQRQ0Fhv/NPjwAgcEc4tT9IAWnJA/zUQ0oCYQAhPUwII0xEAJEZ4AkCiRxBYUFpGUNBYb/zT48A4AC/AWnJA/vUQWkZQ0Fhv/NPjwDgAL8BackD+9QAmUkcAJFlaKlC4tMBaRFCAtACYQEgOL0AIDi9CLUABIAOAJAkSCpKAmEAmQkCiRxBYUFpCCMZQ0Fhv/NPjwDgAL8BackD+9RBaRlDQWG/80+PAOAAvwFpyQP71AFpEUIC0AJhASAIvQAgCL0wtckcEUuJCBZNiQAdYQEkXGER4BRoBGC/80+PAOAAvxxp5AP71BxpLEIC0B1hASAwvQAdCR8SHQAp69FYaUAIQABYYQAgML0jAWdFACACQKuJ780EAAAAqqoAAAAwAED/DwAA+AAADwAAAAAAAAAAAAAAAAgAAAAIAAAAEAAAACAAAABAAAAAQAAAAEAAAABAAAAAAAAAAAAAAAAAAAAA
+  pc_init: 0x1
+  pc_uninit: 0x4b
+  pc_program_page: 0x111
+  pc_erase_sector: 0xc1
+  pc_erase_all: 0x5d
+  data_section_offset: 0x178
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8010000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x400
+      address: 0x0

@@ -252,28 +252,84 @@ pub(crate) fn open_session_retry(
         .get(probe_idx)
         .ok_or_else(|| anyhow!("no probe #{probe_idx} ({} found)", probes.len()))?;
     let tries = tries.max(1);
+    let mut chip = chip.to_owned();
+    let mut tried_alias = false;
     let mut last: Option<anyhow::Error> = None;
     for i in 1..=tries {
         if let Some(p) = progress.as_mut() {
             p(i);
         }
-        let attempt = (|| -> Result<Session> {
-            let probe = info.open()?;
-            Ok(if under_reset {
-                probe.attach_under_reset(chip.to_string(), Permissions::default())?
-            } else {
-                probe.attach(chip.to_string(), Permissions::default())?
-            })
-        })();
-        match attempt {
-            Ok(mut s) => {
-                // Stop the core right away: firmware that runs on may disable the SWD pins or go to sleep.
-                let halted = halt
-                    && s.core(0)
-                        .and_then(|mut c| c.halt(Duration::from_millis(500)))
-                        .is_ok();
-                return Ok((s, i, halted));
+        // Some cheap CMSIS-DAP probes answer a batch with "0 transfers, ACK OK" now and then.
+        // probe-rs 0.24 indexes that empty response and panics (cmsisdap/mod.rs process_batch).
+        // Catch the panic, reopen the probe and try again instead of taking the program down.
+        let panic_msg = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let slot = panic_msg.clone();
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Ok(mut s) = slot.lock() {
+                *s = info.to_string();
             }
+        }));
+        let attempt = (|| -> Result<(Session, bool)> {
+            let mut glitches = 0u32;
+            loop {
+                let name = chip.clone();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(Session, bool)> {
+                        let probe = info.open()?;
+                        let mut s = if under_reset {
+                            probe.attach_under_reset(name.clone(), Permissions::default())?
+                        } else {
+                            probe.attach(name.clone(), Permissions::default())?
+                        };
+                        // Stop the core right away: firmware that runs on may disable the SWD pins or go to sleep.
+                        let halted = halt
+                            && s.core(0)
+                                .and_then(|mut c| c.halt(Duration::from_millis(500)))
+                                .is_ok();
+                        Ok((s, halted))
+                    },
+                ));
+                let normal_err = match r {
+                    Ok(Ok(v)) => return Ok(v),
+                    Ok(Err(e)) => Some(format!("{e:#}")),
+                    Err(_) => {
+                        glitches += 1;
+                        None
+                    }
+                };
+                // An STM32 name makes probe-rs 0.24 run an STM32-specific debug-unlock
+                // sequence (RCC / DBGMCU pokes). Clone probes often choke on that, and the
+                // panic above then hides a perfectly healthy chip. The same chip definition
+                // under a non-STM32 name uses the generic ARM sequence instead, while keeping
+                // the real memory map and flash algorithm.
+                if !tried_alias {
+                    if let Some(a) = clone_safe_alias(&chip) {
+                        eprintln!(
+                            "note: {chip} uses an STM32 debug sequence this probe mishandles; \
+                             retrying as {a} (same chip, generic debug sequence)"
+                        );
+                        chip = a;
+                        tried_alias = true;
+                        continue;
+                    }
+                }
+                if let Some(m) = normal_err {
+                    bail!("{m}");
+                }
+                if glitches >= 5 {
+                    let m = panic_msg.lock().map(|s| s.clone()).unwrap_or_default();
+                    bail!(
+                        "the probe kept returning malformed CMSIS-DAP replies ({m}). \
+                         This is a known probe-rs 0.24 problem with some probe firmware; \
+                         try reconnecting, or use a different CMSIS-DAP / ST-Link probe"
+                    );
+                }
+            }
+        })();
+        std::panic::set_hook(prev_hook);
+        match attempt {
+            Ok((s, halted)) => return Ok((s, i, halted)),
             Err(e) => {
                 last = Some(e);
                 if delay_ms > 0 {
@@ -287,6 +343,67 @@ pub(crate) fn open_session_retry(
         bail!("no response after {tries} attempts (last error: {e:#}). Check power and the SWDIO / SWCLK / GND wiring");
     }
     Err(e)
+}
+
+/// Register a copy of a built-in chip definition whose name does not start with
+/// "STM32", and return that name.
+///
+/// probe-rs 0.24 selects its STM32-specific debug sequences purely from the chip
+/// name prefix. Those sequences poke RCC/DBGMCU registers that many clone MCUs and
+/// cheap CMSIS-DAP probes do not handle, which can end in `process_batch` indexing
+/// an empty transfer list. Renaming the chip makes probe-rs use the generic ARM
+/// debug sequence; the memory map and flash algorithms are unchanged.
+fn clone_safe_alias(chip: &str) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    // Added families stay in probe-rs' global registry for the whole process; do not
+    // add the same one twice (the GUI reconnects a lot).
+    static ADDED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    let (target, family) = probe_rs::config::get_target_and_family_by_name(chip).ok()?;
+    if !target.name.starts_with("STM32") {
+        return None;
+    }
+    let alias = format!("SWD_{}", target.name);
+    let added = ADDED.get_or_init(|| Mutex::new(HashSet::new()));
+    if added.lock().ok()?.contains(&alias) {
+        return Some(alias);
+    }
+
+    let mut fam = family;
+    let family_name = format!("{alias} family");
+    fam.name = family_name;
+    fam.variants.retain(|c| c.name == target.name);
+    fam.variants.first_mut()?.name = alias.clone();
+
+    let yaml = dequote_hex(&serde_yaml::to_string(&fam).ok()?);
+    probe_rs::config::add_target_from_yaml(yaml.as_bytes()).ok()?;
+    added.lock().ok()?.insert(alias.clone());
+    Some(alias)
+}
+
+/// probe-rs serialises addresses as quoted hex strings, but its YAML deserialiser
+/// expects plain integers. Undo the quoting on scalar values that are pure hex.
+fn dequote_hex(yaml: &str) -> String {
+    yaml.lines()
+        .map(|line| {
+            let t = line.trim_end();
+            if let Some(pos) = t.rfind(": ") {
+                let (head, val) = t.split_at(pos + 2);
+                if val.len() > 3 && val.starts_with('\'') && val.ends_with('\'') {
+                    let inner = &val[1..val.len() - 1];
+                    if let Some(hex) = inner.strip_prefix("0x") {
+                        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            return format!("{head}{inner}");
+                        }
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn crc32(data: &[u8]) -> u32 {
@@ -1038,5 +1155,27 @@ mod tests {
     #[test]
     fn crc_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn clone_safe_alias_keeps_memory_map_and_flash() {
+        let a = clone_safe_alias("STM32F030C8Tx").expect("STM32 alias");
+        assert_eq!(a, "SWD_STM32F030C8Tx");
+        let t = probe_rs::config::get_target_by_name(&a).expect("alias resolves");
+        assert!(t
+            .flash_algorithms
+            .iter()
+            .any(|f| f.name == "stm32f0xx_64"));
+        assert!(t.memory_map.iter().any(|m| m.contains(0x0800_0000)));
+        assert!(format!("{:?}", t.debug_sequence).contains("DefaultArmSequence"));
+        assert!(clone_safe_alias("Cortex-M0+").is_none());
+
+        // The two families the user actually tried: an M0+ G0 and an M3 F1.
+        for chip in ["STM32G071G8Ux", "STM32F105RB"] {
+            let a = clone_safe_alias(chip).unwrap_or_else(|| panic!("alias for {chip}"));
+            let t = probe_rs::config::get_target_by_name(&a).expect("alias resolves");
+            assert!(!t.flash_algorithms.is_empty());
+            assert!(format!("{:?}", t.debug_sequence).contains("DefaultArmSequence"));
+        }
     }
 }
