@@ -1,0 +1,57 @@
+# Hitenx TM32F01765P6 - STM32F0-controller variant
+# Uses probe-rs's built-in STM32F0xx 64 KB flash algorithm.
+# Try this if the G05x algorithm's Init fails with SwdDpError.
+name: TM32F01765P6_F0
+generated_from_pack: false
+pack_file_release: "probe-rs STM32F0_Series"
+variants:
+- name: TM32F01765P6_F0
+  cores:
+  - name: main
+    type: armv6m
+    core_access_options: !Arm
+      ap: 0
+      psel: 0
+  memory_map:
+  - !Ram
+    name: IRAM1
+    range:
+      start: 0x20000000
+      end: 0x20002800
+    cores:
+    - main
+  - !Nvm
+    name: IROM1
+    range:
+      start: 0x8000000
+      end: 0x8010000
+    is_boot_memory: true
+    cores:
+    - main
+  flash_algorithms:
+  - stm32f0xx_64
+
+flash_algorithms:
+- name: stm32f0xx_64
+  description: STM32F0xx 64kB Flash
+  cores:
+    - main
+  default: true
+  instructions: RkhFSUFgRklBYAAhAWDBaBQiEUPBYMBpQAcG1EJIQUkBYAYhQWBBSYFgACBwRztIAWmAIhFDAWEAIHBHMLU3SMFoFCQhQ8FgAWkEJSlDAWEBaUAiEUMBYTVJM0oA4BFgw2jbB/vRAWmpQwFhwWghQgTQwWghQ8FgASAwvQAgML0wtSZJymgUIxpDymAKaQIkIkMKYUhhCGlAIhBDCGEkSCFKAOAQYM1o7Qf70QhpoEMIYchoGEAD0MhoGEPIYAEgML3wtRVNSRxJCOtoSQAEJCND62AUJxZMGuAraQEmM0MrYROIA4AQSwDgHGDuaPYH+9EraVsIWwArYetoO0IE0OhoOEPoYAEg8L2AHJIciR4AKeLRACDwvSMBZ0UAIAJAq4nvzVVVAAAAMABA/w8AAKqqAAAAAAAA
+  pc_init: 0x1
+  pc_uninit: 0x2f
+  pc_program_page: 0xc3
+  pc_erase_sector: 0x81
+  pc_erase_all: 0x3d
+  data_section_offset: 0x134
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8010000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 0x64
+    erase_sector_timeout: 0x1770
+    sectors:
+      - size: 0x400
+        address: 0x0
