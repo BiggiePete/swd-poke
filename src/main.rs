@@ -1,0 +1,1042 @@
+//! swdpoke - small, no-frills Cortex-M probe tool (ST-Link + CMSIS-DAP via probe-rs)
+//!
+//! Main workflow:  dump -> edit the .bin -> sync (writes ONLY the bytes that differ)
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use probe_rs::config::{add_target_from_yaml, MemoryRegion};
+use probe_rs::flashing::{download_file_with_options, BinOptions, DownloadOptions, Format};
+use probe_rs::probe::list::Lister;
+use probe_rs::{Core, MemoryInterface, Permissions, RegisterId, Session};
+
+mod detect;
+mod gui;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(about = "Poke, dump and patch Cortex-M devices over ST-Link or CMSIS-DAP")]
+struct Cli {
+    /// Chip name (see `probe-rs chip list`) or a generic core: Cortex-M0, Cortex-M0+, Cortex-M3, Cortex-M4.
+    /// Generic cores can read/poke/dump but cannot program flash.
+    #[arg(short, long, global = true, default_value = "Cortex-M0+")]
+    chip: String,
+    /// Extra target definition (probe-rs YAML incl. flash algorithm); then pass its name with --chip
+    #[arg(long, global = true)]
+    chip_file: Option<String>,
+    /// Probe index from `probes`
+    #[arg(short, long, global = true, default_value_t = 0)]
+    probe: usize,
+    /// Connect while holding reset (sleeping / locked-up / SWD-disabled firmware)
+    #[arg(long, global = true)]
+    under_reset: bool,
+    /// No reset line? Retry the connection this many times, back to back, while you apply power ("catch the wake").
+    /// Implies --halt-on-connect.
+    #[arg(long, global = true, default_value_t = 1)]
+    retry: u32,
+    /// Pause between retries in milliseconds (default 0 = as fast as possible)
+    #[arg(long, global = true, default_value_t = 0)]
+    retry_delay: u64,
+    /// Halt the core as soon as the connection succeeds (stops firmware from disabling SWD or sleeping)
+    #[arg(long, global = true)]
+    halt_on_connect: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+fn parse_num(s: &str) -> Result<u64, String> {
+    let s = s.trim().replace('_', "");
+    let l = s.to_lowercase();
+    let (body, mult) = if let Some(b) = l.strip_suffix('k') {
+        (b.to_string(), 1024)
+    } else if let Some(b) = l.strip_suffix('m') {
+        (b.to_string(), 1024 * 1024)
+    } else {
+        (l.clone(), 1)
+    };
+    let v = if let Some(h) = body.strip_prefix("0x") {
+        u64::from_str_radix(h, 16)
+    } else {
+        body.parse()
+    }
+    .map_err(|e| format!("bad number '{s}': {e}"))?;
+    Ok(v * mult)
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List attached probes
+    Probes,
+    /// Identify the core (CPUID) and show the memory map known for --chip
+    Info,
+    Halt,
+    Run,
+    Step,
+    Reset {
+        #[arg(long)]
+        halt: bool,
+    },
+    /// Show R0-R12, SP, LR, PC
+    Regs,
+    /// Write a core register: set r0 0x1234
+    Set {
+        reg: String,
+        #[arg(value_parser = parse_num)]
+        val: u64,
+    },
+    /// Hex dump memory (sizes accept K/M suffix)
+    Read {
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+        #[arg(value_parser = parse_num)]
+        len: u64,
+    },
+    /// Write bytes (hex string) straight to memory, e.g. RAM or a peripheral register
+    Poke {
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+        hexdata: String,
+    },
+    /// Edit flash IN PLACE: write typed bytes at ADDR, everything else is kept. Backs up the sector(s) first.
+    /// e.g.  edit 0x08001000 "DE AD BE EF"      edit 0x08001000 --text "v1.2"
+    Edit {
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+        data: String,
+        /// Treat DATA as ASCII text instead of hex bytes
+        #[arg(long)]
+        text: bool,
+        #[arg(long)]
+        no_backup: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Load a file into RAM (no flash algorithm involved)
+    Load {
+        file: String,
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+    },
+    /// Dump device memory to a .bin file. With no --len it reads from --addr (default: start of flash)
+    /// all the way to the END of the device.
+    Dump {
+        out: String,
+        #[arg(long, value_parser = parse_num)]
+        addr: Option<u64>,
+        #[arg(long, value_parser = parse_num)]
+        len: Option<u64>,
+        /// Safety limit when the end must be discovered by reading (default 2M)
+        #[arg(long, value_parser = parse_num, default_value = "2M")]
+        max: u64,
+        /// Remove trailing 0xFF (erased) bytes from the result
+        #[arg(long)]
+        trim: bool,
+    },
+    /// Compare device memory with a .bin file placed at ADDR
+    Verify {
+        file: String,
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+    },
+    /// Program firmware: .elf / .hex / .bin (bin needs --addr). Erases only the sectors touched.
+    Flash {
+        file: String,
+        #[arg(long, value_parser = parse_num)]
+        addr: Option<u64>,
+        #[arg(long)]
+        chip_erase: bool,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Write a .bin at ADDR; neighbouring bytes in the same flash sectors are preserved
+    Patch {
+        file: String,
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+        #[arg(long)]
+        no_backup: bool,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Make the device match a full .bin (placed at ADDR) by writing ONLY the regions that differ.
+    /// The intended flow: `dump fw.bin`, edit fw.bin in a hex editor, `sync fw.bin 0x...`
+    Sync {
+        file: String,
+        #[arg(value_parser = parse_num)]
+        addr: u64,
+        /// Differences closer together than this many bytes are written as one block
+        #[arg(long, value_parser = parse_num, default_value = "64")]
+        gap: u64,
+        /// Show what would be written, change nothing
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        no_backup: bool,
+        #[arg(long)]
+        run: bool,
+    },
+    /// Identify the chip like STM32CubeProgrammer: read the ID and flash-size registers, list matching chips
+    Detect,
+    /// Dump common Cortex-M system registers (CPUID, VTOR, CFSR...)
+    Scb,
+    /// Start the graphical interface (a local web page opened in your browser)
+    Gui {
+        #[arg(long, default_value_t = 7878)]
+        port: u16,
+        /// Do not try to open the browser automatically
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+const REGS: [&str; 16] = [
+    "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr",
+    "pc",
+];
+
+fn open(cli: &Cli) -> Result<Session> {
+    if let Some(f) = &cli.chip_file {
+        load_chip_file(f)?;
+    }
+    let tries = cli.retry.max(1);
+    if tries > 1 {
+        eprintln!("waiting for target: up to {tries} attempts, apply power now");
+    }
+    let mut show = |i: u32| {
+        if tries > 1 {
+            eprint!("\r  attempt {i}/{tries}   ");
+        }
+    };
+    let (s, n, halted) = open_session_retry(
+        &cli.chip,
+        cli.probe,
+        cli.under_reset,
+        tries,
+        cli.retry_delay,
+        cli.halt_on_connect || tries > 1,
+        Some(&mut show),
+    )?;
+    if tries > 1 {
+        eprintln!(
+            "\ntarget answered on attempt {n}{}",
+            if halted { ", core halted" } else { "" }
+        );
+    }
+    Ok(s)
+}
+
+pub(crate) fn load_chip_file(f: &str) -> Result<()> {
+    let file = std::fs::File::open(f).with_context(|| format!("opening {f}"))?;
+    add_target_from_yaml(file).context("parsing chip file")?;
+    eprintln!("loaded target definition from {f}");
+    Ok(())
+}
+
+/// Try to attach up to `tries` times back to back (no reset line needed: start this, then power the target).
+/// Returns the session, the attempt that worked, and whether the core was halted.
+pub(crate) fn open_session_retry(
+    chip: &str,
+    probe_idx: usize,
+    under_reset: bool,
+    tries: u32,
+    delay_ms: u64,
+    halt: bool,
+    mut progress: Option<&mut dyn FnMut(u32)>,
+) -> Result<(Session, u32, bool)> {
+    let probes = Lister::new().list_all();
+    if probes.is_empty() {
+        bail!("no probes found (check USB / drivers)");
+    }
+    let info = probes
+        .get(probe_idx)
+        .ok_or_else(|| anyhow!("no probe #{probe_idx} ({} found)", probes.len()))?;
+    let tries = tries.max(1);
+    let mut last: Option<anyhow::Error> = None;
+    for i in 1..=tries {
+        if let Some(p) = progress.as_mut() {
+            p(i);
+        }
+        let attempt = (|| -> Result<Session> {
+            let probe = info.open()?;
+            Ok(if under_reset {
+                probe.attach_under_reset(chip.to_string(), Permissions::default())?
+            } else {
+                probe.attach(chip.to_string(), Permissions::default())?
+            })
+        })();
+        match attempt {
+            Ok(mut s) => {
+                // Stop the core right away: firmware that runs on may disable the SWD pins or go to sleep.
+                let halted = halt
+                    && s.core(0)
+                        .and_then(|mut c| c.halt(Duration::from_millis(500)))
+                        .is_ok();
+                return Ok((s, i, halted));
+            }
+            Err(e) => {
+                last = Some(e);
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+    let e = last.unwrap();
+    if tries > 1 {
+        bail!("no response after {tries} attempts (last error: {e:#}). Check power and the SWDIO / SWCLK / GND wiring");
+    }
+    Err(e)
+}
+
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xEDB8_8320
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+fn hexdump(addr: u64, data: &[u8]) {
+    for (i, row) in data.chunks(16).enumerate() {
+        let h: String = row.iter().map(|b| format!("{b:02x} ")).collect();
+        let a: String = row
+            .iter()
+            .map(|&b| {
+                if (0x20..0x7f).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        println!("{:08x}  {:<48} {}", addr + (i * 16) as u64, h, a);
+    }
+}
+
+/// Chunked read with a progress line (reading 256K over SWD takes a few seconds)
+pub(crate) fn read_mem(session: &mut Session, addr: u64, len: u64) -> Result<Vec<u8>> {
+    let mut core = session.core(0)?;
+    let mut out = vec![0u8; len as usize];
+    const CH: usize = 4096;
+    for (i, chunk) in out.chunks_mut(CH).enumerate() {
+        core.read_8(addr + (i * CH) as u64, chunk)
+            .with_context(|| {
+                format!(
+                    "read failed at {:#x} (read-out protection? bad address?)",
+                    addr + (i * CH) as u64
+                )
+            })?;
+        if len > 16 * 1024 {
+            eprint!(
+                "\r  reading {:>3}%",
+                ((i + 1) * CH).min(len as usize) * 100 / len as usize
+            );
+        }
+    }
+    if len > 16 * 1024 {
+        eprintln!();
+    }
+    Ok(out)
+}
+
+/// Read from `start` to the end of the device without knowing its size.
+/// Known flash region (named chip) -> exact end. Otherwise read until the device stops answering.
+pub(crate) fn dump_to_end(
+    session: &mut Session,
+    start: u64,
+    max: u64,
+) -> Result<(Vec<u8>, String)> {
+    let known = session.target().memory_map.iter().find_map(|r| match r {
+        MemoryRegion::Nvm(n) if n.range.contains(&start) => Some(n.range.end),
+        _ => None,
+    });
+    if let Some(end) = known {
+        let d = read_mem(session, start, end - start)?;
+        return Ok((
+            d,
+            format!("to end of flash at {end:#x} (from the chip's memory map)"),
+        ));
+    }
+    let mut core = session.core(0)?;
+    let mut out: Vec<u8> = Vec::new();
+    let mut addr = start;
+    const CH: usize = 1024;
+    let why;
+    loop {
+        if out.len() as u64 >= max {
+            why = format!("stopped at the {max}-byte safety limit; no end found (raise the limit if the device is larger)");
+            break;
+        }
+        let mut buf = [0u8; CH];
+        if core.read_8(addr, &mut buf).is_ok() {
+            out.extend_from_slice(&buf);
+            addr += CH as u64;
+            if out.len() % (64 * 1024) == 0 {
+                eprint!("\r  read {} KiB", out.len() / 1024);
+            }
+        } else {
+            // end is inside this block: find it word by word
+            let mut off = 0usize;
+            while off < CH {
+                let mut w = [0u8; 4];
+                if core.read_8(addr + off as u64, &mut w).is_err() {
+                    break;
+                }
+                out.extend_from_slice(&w);
+                off += 4;
+            }
+            why = format!(
+                "device stopped answering at {:#x}; treated as the end",
+                addr + off as u64
+            );
+            break;
+        }
+    }
+    eprintln!();
+    if out.is_empty() {
+        bail!("cannot read memory at {start:#x} (wrong address, or read-out protection)");
+    }
+    Ok((out, why))
+}
+
+/// Drop trailing erased bytes (0xFF), keeping the length a multiple of 4.
+pub(crate) fn trim_ff(v: &mut Vec<u8>) {
+    while v.last() == Some(&0xFF) {
+        v.pop();
+    }
+    while v.len() % 4 != 0 {
+        v.push(0xFF);
+    }
+}
+
+/// Accepts "DE AD be ef", "0xDE,0xAD", "de:ad:be:ef" ...
+pub(crate) fn parse_hex_bytes(s: &str) -> Result<Vec<u8>> {
+    let c: String = s
+        .replace("0x", "")
+        .replace("0X", "")
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, ',' | ':' | '-'))
+        .collect();
+    if c.is_empty() {
+        bail!("no bytes given");
+    }
+    if c.len() % 2 != 0 {
+        bail!(
+            "odd number of hex digits ({}): bytes need two digits each",
+            c.len()
+        );
+    }
+    hex::decode(&c).context("not valid hex (use digits 0-9 and A-F)")
+}
+
+fn hex_str(b: &[u8]) -> String {
+    if b.len() <= 32 {
+        b.iter()
+            .map(|x| format!("{x:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        format!(
+            "{} .. {} ({} bytes)",
+            b[..8]
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            b[b.len() - 4..]
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            b.len()
+        )
+    }
+}
+
+/// Erase sector containing `addr` for one flash description (sector groups are relative to flash start).
+fn sector_in(fp: &probe_rs::config::FlashProperties, addr: u64) -> Option<(u64, u64)> {
+    if !fp.address_range.contains(&addr) {
+        return None;
+    }
+    let rel = addr - fp.address_range.start;
+    let mut groups = fp.sectors.clone();
+    groups.sort_by_key(|g| g.address);
+    let g = groups.iter().rev().find(|g| g.address <= rel)?;
+    if g.size == 0 {
+        return None;
+    }
+    let s = fp.address_range.start + g.address + (rel - g.address) / g.size * g.size;
+    Some((s, s + g.size))
+}
+
+/// The erase sector that contains `addr`, from the chip's flash algorithm. None for generic cores.
+pub(crate) fn sector_bounds(session: &Session, addr: u64) -> Option<(u64, u64)> {
+    session
+        .target()
+        .flash_algorithms
+        .iter()
+        .find_map(|alg| sector_in(&alg.flash_properties, addr))
+}
+
+/// In-place edit of flash: change just these bytes, keep everything else in the device as it is.
+/// (The chip can only erase whole sectors, so the sector(s) are read, patched, erased and rewritten.)
+pub(crate) fn edit_flash(
+    session: &mut Session,
+    addr: u64,
+    data: &[u8],
+    backup: bool,
+    run: bool,
+    dry_run: bool,
+) -> Result<String> {
+    if data.is_empty() {
+        bail!("no bytes given");
+    }
+    let end = addr + data.len() as u64;
+    let target_name = session.target().name.clone();
+    // Can probe-rs actually program this address? Only if the chip definition has a flash region (and algorithm) there.
+    let has_flash = session.target().memory_map.iter().any(|r| matches!(r, MemoryRegion::Nvm(n) if n.range.contains(&addr) && n.range.contains(&(end - 1))));
+    let no_flash_msg = format!("'{target_name}' has no flash definition covering {addr:#x}..{end:#x}, so flash cannot be written with this connection \
+        (generic cores like Cortex-M0+ can only read). Reconnect with a chip name whose flash matches your part, or load a chip file. \
+        Note: the Memory tab's \"Write to RAM / register\" button cannot change flash.");
+    if !has_flash && !dry_run {
+        bail!("{no_flash_msg}");
+    }
+
+    session.core(0)?.halt(Duration::from_millis(500)).ok();
+    let (ws, we, known) = match (
+        sector_bounds(session, addr),
+        sector_bounds(session, end - 1),
+    ) {
+        (Some(a), Some(b)) => (a.0, b.1, true),
+        _ => (addr, end, false),
+    };
+    let win = read_mem(session, ws, we - ws)?;
+    let off = (addr - ws) as usize;
+    let old = win[off..off + data.len()].to_vec();
+    if old == data {
+        return Ok("flash already contains exactly these bytes; nothing written".into());
+    }
+    let sect = if known {
+        format!(
+            "sector {ws:#x}..{we:#x} ({} bytes) will be erased and rewritten around your edit",
+            we - ws
+        )
+    } else {
+        "erase sector size unknown for this chip definition".to_string()
+    };
+    let plan = format!(
+        "{addr:#x}: {}  ->  {}   [{sect}]",
+        hex_str(&old),
+        hex_str(data)
+    );
+    if dry_run {
+        return Ok(if has_flash {
+            format!("preview, nothing written. {plan}")
+        } else {
+            format!("preview only, nothing written. {plan}. WARNING: {no_flash_msg}")
+        });
+    }
+    let mut note = String::new();
+    if backup {
+        note = format!(" Backup: {}.", save_backup(ws, &win)?);
+    }
+    write_regions(session, &[(addr, data)], run)?;
+    Ok(format!("wrote {plan}. Verified.{note}"))
+}
+
+/// Write straight to memory (RAM / peripherals), then read back so we can say whether it stuck.
+pub(crate) fn poke_checked(core: &mut Core, addr: u64, data: &[u8]) -> Result<(bool, String)> {
+    core.write_8(addr, data)?;
+    let mut back = vec![0u8; data.len()];
+    core.read_8(addr, &mut back)?;
+    if back == data {
+        Ok((
+            true,
+            format!(
+                "wrote {} byte(s) at {addr:#x}; read back OK: {}",
+                data.len(),
+                hex_str(&back)
+            ),
+        ))
+    } else {
+        Ok((false, format!("write did NOT take effect at {addr:#x}: wanted {}, memory reads {}. \
+        Flash, ROM and protected areas cannot be written this way; use the flash edit (needs a chip with a flash definition).", hex_str(data), hex_str(&back))))
+    }
+}
+
+pub(crate) fn cpu_name(cpuid: u32) -> String {
+    let part = (cpuid >> 4) & 0xFFF;
+    let n = match part {
+        0xC20 => "Cortex-M0",
+        0xC60 => "Cortex-M0+",
+        0xC21 => "Cortex-M1",
+        0xC23 => "Cortex-M3",
+        0xC24 => "Cortex-M4",
+        0xC27 => "Cortex-M7",
+        0xD20 => "Cortex-M23",
+        0xD21 => "Cortex-M33",
+        _ => "unknown core",
+    };
+    format!("{n} r{}p{}", (cpuid >> 20) & 0xF, cpuid & 0xF)
+}
+
+/// Contiguous differing regions between `dev` and `new`, merging runs closer than `gap`.
+pub(crate) fn diff_regions(dev: &[u8], new: &[u8], gap: usize) -> Vec<(usize, usize)> {
+    let mut v: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < new.len() {
+        if dev[i] != new[i] {
+            let s = i;
+            let mut last = i;
+            while i < new.len() && i - last <= gap {
+                if dev[i] != new[i] {
+                    last = i;
+                }
+                i += 1;
+            }
+            v.push((s, last + 1));
+        } else {
+            i += 1;
+        }
+    }
+    v
+}
+
+pub(crate) fn write_regions(
+    session: &mut Session,
+    regions: &[(u64, &[u8])],
+    run: bool,
+) -> Result<()> {
+    let mut loader = session.target().flash_loader();
+    for (a, d) in regions {
+        loader.add_data(*a, d).with_context(|| format!("cannot program {:#x}..{:#x}: this chip definition has no flash there (generic cores cannot write flash; connect with a real chip name or a chip file)", a, *a + d.len() as u64))?;
+    }
+    let mut o = DownloadOptions::default();
+    o.keep_unwritten_bytes = true; // read-modify-write the rest of each erased sector
+    o.verify = true;
+    loader.commit(session, o).context("flash programming failed (generic cores have no flash algorithm - use a real --chip or --chip-file)")?;
+    if run {
+        session.core(0)?.reset()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn save_backup(addr: u64, data: &[u8]) -> Result<String> {
+    let name = format!(
+        "backup_{:08x}_{:x}_{:08x}.bin",
+        addr,
+        data.len(),
+        crc32(data)
+    );
+    std::fs::write(&name, data)?;
+    eprintln!("backup of original bytes saved: {name}");
+    Ok(name)
+}
+
+fn show_regs(core: &mut Core) -> Result<()> {
+    for (i, name) in REGS.iter().enumerate() {
+        let v: u32 = core.read_core_reg(RegisterId(i as u16))?;
+        print!("{name:>3}={v:08x}  ");
+        if i % 4 == 3 {
+            println!();
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Cmd::Probes = cli.cmd {
+        for (i, p) in Lister::new().list_all().iter().enumerate() {
+            println!(
+                "#{i}: {} [{:04x}:{:04x}] sn={:?}",
+                p.identifier, p.vendor_id, p.product_id, p.serial_number
+            );
+        }
+        return Ok(());
+    }
+    if let Cmd::Gui { port, no_browser } = &cli.cmd {
+        if let Some(f) = &cli.chip_file {
+            load_chip_file(f)?;
+        }
+        return gui::run(*port, *no_browser, &cli.chip);
+    }
+    let mut session = open(&cli)?;
+
+    match &cli.cmd {
+        Cmd::Info => {
+            let cpuid = session.core(0)?.read_word_32(0xE000ED00)?;
+            println!("CPUID {cpuid:08x} = {}", cpu_name(cpuid));
+            println!("target '{}' memory map:", session.target().name);
+            for r in &session.target().memory_map {
+                match r {
+                    MemoryRegion::Nvm(n) => println!(
+                        "  flash {:#010x}..{:#010x} ({} KiB)",
+                        n.range.start,
+                        n.range.end,
+                        (n.range.end - n.range.start) / 1024
+                    ),
+                    MemoryRegion::Ram(n) => println!(
+                        "  ram   {:#010x}..{:#010x} ({} KiB)",
+                        n.range.start,
+                        n.range.end,
+                        (n.range.end - n.range.start) / 1024
+                    ),
+                    MemoryRegion::Generic(n) => {
+                        println!("  other {:#010x}..{:#010x}", n.range.start, n.range.end)
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Cmd::Detect => {
+            detect::detect(&mut session)?.print();
+            return Ok(());
+        }
+        Cmd::Dump {
+            out,
+            addr,
+            len,
+            max,
+            trim,
+        } => {
+            let start = match addr {
+                Some(a) => *a,
+                None => session
+                    .target()
+                    .memory_map
+                    .iter()
+                    .find_map(|r| {
+                        if let MemoryRegion::Nvm(n) = r {
+                            Some(n.range.start)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "this chip has no known flash region; pass --addr (e.g. 0x08000000)"
+                        )
+                    })?,
+            };
+            let (mut data, why) = match len {
+                Some(l) => (
+                    read_mem(&mut session, start, *l)?,
+                    "requested length".to_string(),
+                ),
+                None => dump_to_end(&mut session, start, *max)?,
+            };
+            if *trim {
+                trim_ff(&mut data);
+            }
+            std::fs::write(out, &data)?;
+            println!(
+                "dumped {:#x}..{:#x} ({} bytes, {why}) -> {out}  crc32={:08x}",
+                start,
+                start + data.len() as u64,
+                data.len(),
+                crc32(&data)
+            );
+            return Ok(());
+        }
+        Cmd::Verify { file, addr } => {
+            let want = std::fs::read(file)?;
+            let got = read_mem(&mut session, *addr, want.len() as u64)?;
+            let regs = diff_regions(&got, &want, 0);
+            if regs.is_empty() {
+                println!(
+                    "MATCH: {} bytes at {:#x}, crc32={:08x}",
+                    want.len(),
+                    addr,
+                    crc32(&want)
+                );
+            } else {
+                let n: usize = regs.iter().map(|(s, e)| e - s).sum();
+                println!(
+                    "DIFFERS: {n} bytes in {} region(s); first at {:#x}",
+                    regs.len(),
+                    addr + regs[0].0 as u64
+                );
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Cmd::Flash {
+            file,
+            addr,
+            chip_erase,
+            run,
+        } => {
+            session.core(0)?.halt(Duration::from_millis(500)).ok();
+            let fmt = match file.rsplit('.').next().map(str::to_lowercase).as_deref() {
+                Some("elf") => Format::Elf,
+                Some("hex") | Some("ihex") => Format::Hex,
+                _ => Format::Bin(BinOptions {
+                    base_address: Some(addr.ok_or_else(|| anyhow!("--addr needed for .bin"))?),
+                    skip: 0,
+                }),
+            };
+            let mut o = DownloadOptions::default();
+            o.do_chip_erase = *chip_erase;
+            o.verify = true;
+            download_file_with_options(&mut session, file, fmt, o)?;
+            if *run {
+                session.core(0)?.reset()?;
+            }
+            println!("flashed + verified");
+            return Ok(());
+        }
+        Cmd::Edit {
+            addr,
+            data,
+            text,
+            no_backup,
+            dry_run,
+            run,
+        } => {
+            let bytes = if *text {
+                data.as_bytes().to_vec()
+            } else {
+                parse_hex_bytes(data)?
+            };
+            println!(
+                "{}",
+                edit_flash(&mut session, *addr, &bytes, !*no_backup, *run, *dry_run)?
+            );
+            return Ok(());
+        }
+        Cmd::Patch {
+            file,
+            addr,
+            no_backup,
+            run,
+        } => {
+            let data = std::fs::read(file)?;
+            session.core(0)?.halt(Duration::from_millis(500)).ok();
+            if !*no_backup {
+                let old = read_mem(&mut session, *addr, data.len() as u64)?;
+                save_backup(*addr, &old)?;
+            }
+            write_regions(&mut session, &[(*addr, &data)], *run)?;
+            println!(
+                "patched {} bytes at {:#x} (sector neighbours preserved, verified)",
+                data.len(),
+                addr
+            );
+            return Ok(());
+        }
+        Cmd::Sync {
+            file,
+            addr,
+            gap,
+            dry_run,
+            no_backup,
+            run,
+        } => {
+            let new = std::fs::read(file)?;
+            session.core(0)?.halt(Duration::from_millis(500)).ok();
+            let dev = read_mem(&mut session, *addr, new.len() as u64)?;
+            let regs = diff_regions(&dev, &new, *gap as usize);
+            if regs.is_empty() {
+                println!("device already matches {file}, nothing to do");
+                return Ok(());
+            }
+            let total: usize = regs.iter().map(|(s, e)| e - s).sum();
+            for (s, e) in &regs {
+                println!(
+                    "  {:#010x}..{:#010x} ({} bytes)",
+                    addr + *s as u64,
+                    addr + *e as u64,
+                    e - s
+                );
+            }
+            println!(
+                "{} region(s), {} of {} bytes differ",
+                regs.len(),
+                total,
+                new.len()
+            );
+            if *dry_run {
+                return Ok(());
+            }
+            if !*no_backup {
+                save_backup(*addr, &dev)?;
+            }
+            let parts: Vec<(u64, &[u8])> = regs
+                .iter()
+                .map(|(s, e)| (addr + *s as u64, &new[*s..*e]))
+                .collect();
+            write_regions(&mut session, &parts, *run)?;
+            println!("done, verified");
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let mut core = session.core(0)?;
+    let t = Duration::from_millis(500);
+    match cli.cmd {
+        Cmd::Halt => {
+            core.halt(t)?;
+            show_regs(&mut core)?;
+        }
+        Cmd::Run => core.run()?,
+        Cmd::Step => {
+            core.step()?;
+            show_regs(&mut core)?;
+        }
+        Cmd::Reset { halt } => {
+            if halt {
+                core.reset_and_halt(t)?;
+            } else {
+                core.reset()?;
+            }
+        }
+        Cmd::Regs => show_regs(&mut core)?,
+        Cmd::Set { reg, val } => {
+            let i = REGS
+                .iter()
+                .position(|r| *r == reg.to_lowercase())
+                .ok_or_else(|| anyhow!("bad register '{reg}'"))?;
+            core.write_core_reg(RegisterId(i as u16), val as u32)?;
+        }
+        Cmd::Read { addr, len } => {
+            let mut buf = vec![0u8; len as usize];
+            core.read_8(addr, &mut buf)?;
+            hexdump(addr, &buf);
+        }
+        Cmd::Poke { addr, hexdata } => {
+            let (_, m) = poke_checked(&mut core, addr, &parse_hex_bytes(&hexdata)?)?;
+            println!("{m}");
+        }
+        Cmd::Load { file, addr } => {
+            core.halt(t)?;
+            core.write_8(addr, &std::fs::read(file)?)?;
+        }
+        Cmd::Scb => {
+            for (n, a) in [
+                ("CPUID", 0xE000ED00u64),
+                ("ICSR", 0xE000ED04),
+                ("VTOR", 0xE000ED08),
+                ("AIRCR", 0xE000ED0C),
+                ("SCR", 0xE000ED10),
+                ("CCR", 0xE000ED14),
+                ("CFSR (M3/M4)", 0xE000ED28),
+                ("HFSR (M3/M4)", 0xE000ED2C),
+                ("DHCSR", 0xE000EDF0),
+                ("DEMCR", 0xE000EDFC),
+                ("CPACR (FPU)", 0xE000ED88),
+            ] {
+                match core.read_word_32(a) {
+                    Ok(v) => println!("{n:<14} @{a:08x} = {v:08x}"),
+                    Err(_) => println!("{n:<14} n/a"),
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_merges_close_runs_and_splits_far_ones() {
+        let dev = vec![0u8; 1000];
+        let mut new = dev.clone();
+        new[10] = 1;
+        new[20] = 1; // 10 apart  -> one region with gap 64
+        new[500] = 1; // far away  -> separate region
+        new[999] = 1; // last byte -> must not overflow
+        let r = diff_regions(&dev, &new, 64);
+        assert_eq!(r, vec![(10, 21), (500, 501), (999, 1000)]);
+        assert!(diff_regions(&dev, &dev, 64).is_empty());
+        assert_eq!(diff_regions(&dev, &new, 0).len(), 4);
+    }
+
+    #[test]
+    fn numbers_and_suffixes() {
+        assert_eq!(parse_num("0x08000000").unwrap(), 0x0800_0000);
+        assert_eq!(parse_num("128K").unwrap(), 131072);
+        assert_eq!(parse_num("1m").unwrap(), 1 << 20);
+    }
+
+    #[test]
+    fn trim_keeps_word_alignment() {
+        let mut v = vec![1, 2, 3, 4, 5, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        trim_ff(&mut v);
+        assert_eq!(v, vec![1, 2, 3, 4, 5, 0xFF, 0xFF, 0xFF]);
+        let mut e = vec![0xFFu8; 16];
+        trim_ff(&mut e);
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn hex_input_formats() {
+        assert_eq!(
+            parse_hex_bytes("DE AD be ef").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert_eq!(parse_hex_bytes("0xDE,0xAD").unwrap(), vec![0xde, 0xad]);
+        assert_eq!(parse_hex_bytes("de:ad").unwrap(), vec![0xde, 0xad]);
+        assert!(parse_hex_bytes("abc").is_err());
+        assert!(parse_hex_bytes("zz").is_err());
+        assert!(parse_hex_bytes("  ").is_err());
+    }
+
+    #[test]
+    fn sector_lookup_mixed_layout() {
+        use probe_rs::config::{FlashProperties, SectorDescription};
+        // STM32F4-like: 4 x 16K, 1 x 64K, then 128K sectors
+        let fp = FlashProperties {
+            address_range: 0x0800_0000..0x0810_0000,
+            sectors: vec![
+                SectorDescription {
+                    size: 0x4000,
+                    address: 0,
+                },
+                SectorDescription {
+                    size: 0x10000,
+                    address: 0x10000,
+                },
+                SectorDescription {
+                    size: 0x20000,
+                    address: 0x20000,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            sector_in(&fp, 0x0800_0000),
+            Some((0x0800_0000, 0x0800_4000))
+        );
+        assert_eq!(
+            sector_in(&fp, 0x0800_FFFF),
+            Some((0x0800_C000, 0x0801_0000))
+        );
+        assert_eq!(
+            sector_in(&fp, 0x0801_0000),
+            Some((0x0801_0000, 0x0802_0000))
+        );
+        assert_eq!(
+            sector_in(&fp, 0x0803_FFFF),
+            Some((0x0802_0000, 0x0804_0000))
+        );
+        assert_eq!(sector_in(&fp, 0x2000_0000), None);
+    }
+
+    #[test]
+    fn crc_known_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+}

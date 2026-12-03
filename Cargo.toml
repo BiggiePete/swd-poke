@@ -1,0 +1,18 @@
+[package]
+name = "swdpoke"
+version = "0.2.0"
+edition = "2021"
+description = "Tiny ST-Link / CMSIS-DAP poke, dump, patch tool built on probe-rs"
+
+[dependencies]
+probe-rs = "=0.24.0"                            # pinned: API changes between minor versions
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+hex = "0.4"
+tiny_http = "0.12"
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

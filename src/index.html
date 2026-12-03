@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>swdpoke</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#f4f5f7;--panel:#fff;--fg:#1c2127;--mut:#6b7480;--line:#d5d9df;--acc:#0b63ce;--accfg:#fff;--bad:#c62828;--good:#1b7f3b;--warn:#b26a00}
+@media (prefers-color-scheme:dark){:root{--bg:#15181c;--panel:#1e2227;--fg:#e4e7eb;--mut:#8b94a0;--line:#343a42;--acc:#4c9dff;--accfg:#06121f;--bad:#ff6b6b;--good:#4cc774;--warn:#f0a93b}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg);display:flex;flex-direction:column;height:100vh}
+header{background:var(--panel);border-bottom:1px solid var(--line);padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+header label{color:var(--mut);font-size:12px}
+input,select,button{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:5px;padding:5px 8px}
+input[type=checkbox]{padding:0}
+button{cursor:pointer}button:hover{border-color:var(--acc)}
+button.p{background:var(--acc);color:var(--accfg);border-color:var(--acc)}
+button.d{color:var(--bad);border-color:var(--bad)}
+button:disabled{opacity:.45;cursor:default}
+.mono{font-family:ui-monospace,Consolas,monospace}
+#pill{margin-left:auto;padding:3px 10px;border-radius:12px;border:1px solid var(--line);font-size:12px}
+nav{display:flex;gap:2px;padding:8px 12px 0;background:var(--bg)}
+nav button{border-radius:5px 5px 0 0;border-bottom:none}
+nav button.on{background:var(--panel);border-color:var(--line);font-weight:600}
+main{flex:1;overflow:auto;padding:0 12px 12px}
+.tab{display:none;background:var(--panel);border:1px solid var(--line);padding:12px;border-radius:0 5px 5px 5px}
+.tab.on{display:block}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.row label{color:var(--mut)}
+h3{margin:14px 0 8px;font-size:13px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+pre.hex{margin:0;padding:8px;background:var(--bg);border:1px solid var(--line);border-radius:5px;overflow:auto;max-height:340px;font-size:12.5px}
+table{border-collapse:collapse}td,th{padding:3px 10px 3px 0;text-align:left}th{color:var(--mut);font-weight:500}
+td input{width:110px}
+#log{height:130px;overflow:auto;background:var(--panel);border-top:1px solid var(--line);padding:6px 12px;font-size:12.5px}
+#log div.e{color:var(--bad)}#log div.o{color:var(--good)}#log div.i{color:var(--mut)}
+.note{color:var(--mut);font-size:12.5px}
+.regions{margin:6px 0 0;font-size:12.5px}
+#det{background:var(--panel);border-bottom:1px solid var(--line);padding:8px 12px;font-size:12.5px}
+#det .w{color:var(--warn)}
+#ov{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;align-items:center;justify-content:center;z-index:10}
+#ov.on{display:flex}
+#box{background:var(--panel);border:1px solid var(--line);border-radius:8px;width:min(640px,94vw);max-height:84vh;display:flex;flex-direction:column;padding:16px;gap:10px}
+#box h2{margin:0;font-size:16px}
+#plist{overflow:auto;border:1px solid var(--line);border-radius:5px;min-height:120px}
+#plist table{width:100%}#plist tr{cursor:pointer}#plist tr:hover{background:var(--bg)}#plist tr.sel{background:var(--acc);color:var(--accfg)}
+#plist td,#plist th{padding:4px 10px}#plist th{position:sticky;top:0;background:var(--panel)}
+</style></head><body>
+<header>
+  <label>Probe</label><select id="probe"></select><button id="rprobe" title="Rescan probes">&#8635;</button>
+  <label>Chip</label><input id="chip" list="chips" size="22" placeholder="Cortex-M0+  or  STM32F401RETx">
+  <datalist id="chips"></datalist>
+  <label><input type="checkbox" id="ur"> connect under reset</label>
+  <button id="yaml" title="Load a probe-rs target YAML (adds a flash algorithm for an unlisted chip)">Chip file&hellip;</button>
+  <input type="file" id="yamlf" hidden>
+  <button class="p" id="conn">Connect</button>
+  <button id="catch" title="No reset line? Click, then power the target. Retries the connection back to back and halts the core the moment it answers.">Catch power-up</button>
+  <input id="catchn" value="100" size="3" title="number of attempts">
+  <button id="detb" title="Read the chip's ID and flash-size registers and suggest matching chips">Detect chip</button>
+  <label title="After connecting with a generic core, detect the chip and reconnect by itself when exactly one chip matches"><input type="checkbox" id="autore" checked> auto-reconnect on single match</label>
+  <span id="pill" class="mono">disconnected</span>
+</header>
+<div id="det" hidden></div>
+<div id="ov"><div id="box">
+  <h2 id="p-title">Which chip is it?</h2>
+  <div class="note" id="p-sub"></div>
+  <input id="p-filter" placeholder="filter, e.g. C8 or 48">
+  <div id="plist"></div>
+  <div class="row" style="margin:0"><button class="p" id="p-ok" disabled>Reconnect as selected chip</button><button id="p-no">Keep generic (read-only)</button></div>
+</div></div>
+<nav id="nav"><button data-t="mem" class="on">Memory</button><button data-t="flash">Flash / Files</button><button data-t="core">Core</button><button data-t="regs">Registers</button></nav>
+<main>
+<section class="tab on" id="t-mem">
+  <div class="row" style="padding:8px;border:1px solid var(--line);border-radius:5px;background:var(--bg)">
+    <b>Dump bin</b><label>from</label><input id="d-addr" class="mono" value="0x08000000" size="12">
+    <label>to end of device</label>
+    <button class="p" id="d-go">Dump bin</button>
+    <label><input type="checkbox" id="d-trim"> trim trailing 0xFF</label>
+    <label>limit <input id="d-max" class="mono" value="2M" size="5" title="safety limit when the size is unknown"></label>
+  </div>
+  <div class="row"><label>Address</label><input id="m-addr" class="mono" value="0x08000000" size="12">
+    <label>Length</label><input id="m-len" class="mono" value="256" size="8">
+    <button class="p" id="m-read">Read</button><button id="m-dump">Save as .bin&hellip;</button>
+    <span id="m-quick"></span></div>
+  <pre class="hex mono" id="m-view">Connect, then press Read.</pre>
+  <h3>Type bytes and write them</h3>
+  <div class="row"><input id="m-hex" class="mono" size="48" placeholder="DE AD BE EF   (written starting at the Address above)">
+    <label><input type="checkbox" id="m-text"> ASCII text</label>
+    <label><input type="checkbox" id="m-bak" checked> back up sector first</label></div>
+  <div class="row"><button id="m-fprev">Preview flash edit</button>
+    <button class="p" id="m-flash">Write to FLASH (in place)</button>
+    <button id="m-write">Write to RAM / register</button></div>
+  <div class="note"><b>Flash edit</b> changes only the bytes you typed: the sector is read, patched, erased and rewritten, and the rest of the device stays as it was. A backup file of the whole sector is saved first and the result is verified.
+  Flash edits need a chip with a flash algorithm. <b>RAM / register</b> writes go straight to memory and do not work on flash.</div>
+</section>
+
+<section class="tab" id="t-flash">
+  <div class="row"><input type="file" id="f-file"><span class="note" id="f-info"></span></div>
+  <div class="row"><label>Start address</label><input id="f-addr" class="mono" value="0x08000000" size="12">
+    <span class="note">needed for .bin, patch, sync, verify and RAM load; ignored for .elf / .hex programming</span></div>
+  <div class="row">
+    <label><input type="checkbox" id="f-bak" checked> backup original bytes</label>
+    <label><input type="checkbox" id="f-run"> reset &amp; run afterwards</label>
+    <label><input type="checkbox" id="f-ce"> chip erase first (Program only)</label>
+  </div>
+  <h3>Write only part of the firmware</h3>
+  <div class="row"><button id="f-sprev">Sync: preview differences</button><button class="p" id="f-sync">Sync: write only differences</button>
+    <button id="f-patch">Patch: write file at address</button></div>
+  <div class="regions mono" id="f-regions"></div>
+  <h3>Whole image</h3>
+  <div class="row"><button class="p" id="f-prog">Program (.elf / .hex / .bin)</button><button id="f-ver">Verify against device</button>
+    <button id="f-ram">Load file to RAM / memory</button><button class="d" id="f-erase">Mass erase&hellip;</button></div>
+  <div class="note">Typical flow: Memory &rarr; Save as .bin (full backup) &rarr; edit the .bin &rarr; here: preview differences &rarr; write only differences &rarr; verify.<br>
+  Programming needs a chip with a flash algorithm (named chip, or a chip file). A generic core such as Cortex-M0+ can read, dump and step only.</div>
+</section>
+
+<section class="tab" id="t-core">
+  <div class="row"><button id="c-halt">Halt</button><button id="c-run">Run</button><button id="c-step">Step</button>
+    <button id="c-reset">Reset</button><button id="c-rh">Reset &amp; halt</button><button id="c-reg" class="p">Refresh registers</button></div>
+  <table id="c-tbl"></table>
+  <div class="note">Edit a value and press Enter to write it (core must be halted).</div>
+</section>
+
+<section class="tab" id="t-regs">
+  <div class="row"><button class="p" id="r-scb">Read system registers</button><span class="note" id="r-core"></span></div>
+  <table id="r-tbl"></table>
+  <h3>Any 32-bit register</h3>
+  <div class="row"><label>Address</label><input id="r-addr" class="mono" value="0x40022000" size="12">
+    <button id="r-rd">Read</button><input id="r-val" class="mono" size="12" placeholder="value"><button id="r-wr">Write</button></div>
+  <div class="note">Use this for flash option bytes and peripheral registers: look the address up in the chip's reference manual. M0/M0+ have no CFSR/HFSR.</div>
+</section>
+</main>
+<div id="log" class="mono"></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const P=new URLSearchParams(location.search), TOK=P.get('t');
+let busy=0, connected=false, info=null;
+const hex8=n=>n.toString(16).padStart(8,'0');
+function log(m,c='i'){const d=document.createElement('div');d.className=c;d.textContent=new Date().toLocaleTimeString()+'  '+m;$('log').appendChild(d);$('log').scrollTop=1e9}
+async function api(path,params={},body=null,quiet=false){
+  const q=new URLSearchParams({t:TOK,...params});busy++;
+  try{const r=await fetch(path+'?'+q,{method:body?'POST':'GET',body});
+    const j=await r.json().catch(()=>({}));
+    if(!r.ok) throw new Error(j.error||r.statusText);
+    return j;
+  }catch(e){ if(!quiet) log(e.message,'e'); throw e }
+  finally{busy--}
+}
+const go=(fn)=>async()=>{try{await fn()}catch(e){}};
+function need(){ if(!connected){log('not connected','e');throw new Error('nc')} }
+
+// tabs
+$('nav').onclick=e=>{const t=e.target.dataset.t;if(!t)return;
+  document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b===e.target));
+  document.querySelectorAll('.tab').forEach(s=>s.classList.toggle('on',s.id==='t-'+t))};
+
+// connection
+async function probes(){const l=await api('/api/probes');const s=$('probe');s.innerHTML='';
+  l.forEach(p=>s.add(new Option(p.name,p.index)));if(!l.length)s.add(new Option('no probe found',''))}
+$('rprobe').onclick=go(probes);
+$('chip').value=P.get('chip')||'Cortex-M0+';
+$('yaml').onclick=()=>$('yamlf').click();
+$('yamlf').onchange=go(async()=>{const f=$('yamlf').files[0];if(!f)return;await api('/api/chipfile',{},await f.arrayBuffer());log('loaded chip file '+f.name+' - now type its chip name','o');loadChips()});
+$('conn').onclick=go(async()=>{
+  if(connected){await api('/api/disconnect');setConn(false);log('disconnected');return}
+  await api('/api/connect',{probe:$('probe').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0});
+  log('connected to '+$('chip').value,'o');await refresh();
+  if(isGeneric($('chip').value.trim())){try{await runDetect(true)}catch(e){}}});
+function setConn(c){connected=c;$('conn').textContent=c?'Disconnect':'Connect';$('conn').classList.toggle('p',!c);
+  if(!c){$('pill').textContent='disconnected';info=null;$('det').hidden=true}}
+async function refresh(){
+  const s=await api('/api/status',{},null,true);setConn(s.connected);
+  if(!s.connected)return;
+  if(!info){info=await api('/api/info');
+    $('r-core').textContent=info.core+'  (CPUID '+info.cpuid+')';
+    log('core: '+info.core+', target: '+info.target,'o');
+    $('m-quick').innerHTML='';
+    info.regions.forEach(r=>{const b=document.createElement('button');b.textContent=r.kind+' '+hex8(r.start);
+      b.onclick=()=>{$('m-addr').value='0x'+hex8(r.start);if(r.kind==='flash'){$('f-addr').value='0x'+hex8(r.start);$('d-addr').value='0x'+hex8(r.start)}};$('m-quick').appendChild(b)});}
+  $('pill').textContent=(info?info.core+' · ':'')+s.state;
+}
+setInterval(()=>{if(!busy&&connected)refresh().catch(()=>{})},2000);
+async function loadChips(){try{const l=await api('/api/chips',{},null,true);$('chips').innerHTML=l.map(c=>'<option value="'+c+'">').join('')}catch(e){}}
+
+// catch the wake: retry the connection back to back while the user powers the target
+let catching=false;
+$('catch').onclick=go(async()=>{
+  if(catching){catching=false;$('catch').textContent='Cancelling...';return}
+  if(connected){await api('/api/disconnect');setConn(false)}
+  const total=Math.max(1,Math.min(1000,+$('catchn').value||100)),chip=$('chip').value.trim();
+  catching=true;$('catch').textContent='Cancel';$('conn').disabled=true;
+  log('catching power-up: up to '+total+' back-to-back attempts - apply power to the target now','i');
+  let done=0;
+  try{
+    while(catching&&done<total){
+      const n=Math.min(10,total-done);
+      $('pill').textContent='waiting for target... attempt '+(done+1)+'/'+total;
+      const r=await api('/api/connect',{probe:$('probe').value,chip,under_reset:$('ur').checked?1:0,tries:n,halt:1});
+      if(r.ok){
+        log('caught the target on attempt '+(done+r.attempts)+(r.halted?', core halted':', but the halt failed (press Halt)'),r.halted?'o':'e');
+        info=null;await refresh();
+        if(isGeneric(chip)){try{await runDetect(true)}catch(e){}}
+        return}
+      done+=n}
+    log(catching?'no target answered in '+total+' attempts. Check wiring (SWDIO, SWCLK, GND), that the target gets power, and that firmware has not disabled SWD.':'cancelled after '+done+' attempts',catching?'e':'i')
+  }finally{catching=false;$('catch').textContent='Catch power-up';$('conn').disabled=false;if(!connected)$('pill').textContent='disconnected'}
+});
+
+// chip detection
+const isGeneric=n=>/^Cortex-M/i.test(n);
+const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+async function reconnectAs(name){
+  const prev=$('chip').value.trim();
+  try{await api('/api/disconnect');setConn(false);$('chip').value=name;
+    await api('/api/connect',{probe:$('probe').value,chip:name,under_reset:$('ur').checked?1:0});
+    info=null;log('reconnected as '+name+' (flash programming now available if the chip has a flash algorithm)','o');await refresh();
+  }catch(e){log('could not connect as '+name+'; going back to '+prev,'e');$('chip').value=prev;
+    try{await api('/api/connect',{probe:$('probe').value,chip:prev,under_reset:$('ur').checked?1:0});info=null;await refresh()}catch(_){setConn(false)}}
+}
+function renderDet(d){const L=[];
+  L.push('<b>Detected</b> &nbsp;core '+esc(d.core)+' (CPUID '+d.cpuid+')');
+  if(d.family)L.push('family <b>'+esc(d.family)+'</b>, DEV_ID '+d.dev_id+', rev '+d.rev_id);
+  else L.push('no known STM32 ID found');
+  if(d.flash_kb)L.push('flash size register: <b>'+d.flash_kb+' KiB</b>');
+  if(d.est_end)L.push('readable flash found by probing: '+d.est_base+' .. '+d.est_end+' ('+d.est_kb+' KiB)');
+  d.notes.forEach(n=>L.push('<span class="w">'+esc(n)+'</span>'));
+  if(d.raw.length)L.push('raw ID reads: '+d.raw.map(r=>'@'+r.addr+' = <span class="mono">'+r.value+'</span>').join(', '));
+  let t=L.join('<br>');
+  if(d.candidates.length)t+='<br><button id="det-pick" class="p" style="margin-top:6px">Choose chip ('+d.candidates.length+' match'+(d.candidates.length>1?'es':'')+')&hellip;</button>';
+  $('det').innerHTML=t;$('det').hidden=false;
+  const b=$('det-pick');if(b)b.onclick=()=>openPicker(d);
+}
+let pickSel=null,pickData=null;
+function closePicker(){$('ov').classList.remove('on')}
+function drawList(){const f=$('p-filter').value.trim().toLowerCase();
+  const rows=pickData.candidates.filter(c=>!f||c.name.toLowerCase().includes(f));
+  $('plist').innerHTML='<table><tr><th>Chip</th><th>Flash</th><th>RAM</th></tr>'+rows.map(c=>
+    '<tr data-n="'+esc(c.name)+'" class="'+(c.name===pickSel?'sel':'')+'"><td class="mono">'+esc(c.name)+'</td><td>'+(c.flash_kb||'?')+' KiB</td><td>'+(c.ram_kb||'?')+' KiB</td></tr>').join('')+'</table>';
+  $('p-ok').disabled=!pickSel}
+function openPicker(d){pickData=d;pickSel=d.candidates.length===1?d.candidates[0].name:null;
+  $('p-title').textContent='Detected '+(d.family||'a chip')+(d.flash_kb?' with '+d.flash_kb+' KiB flash':'')+' - which one is it?';
+  $('p-sub').textContent=d.size_matched
+    ?d.candidates.length+' known chip(s) share this ID and flash size. Pick yours (parts with the same flash size usually share a programming algorithm, so pick by package if unsure).'
+    :'No known chip matches the flash size exactly, so the whole family is listed. Choosing a wrong density can erase the wrong sectors - take a full dump first.';
+  $('p-filter').value='';drawList();$('ov').classList.add('on');$('p-filter').focus()}
+$('p-filter').oninput=drawList;
+$('plist').onclick=e=>{const r=e.target.closest('tr[data-n]');if(!r)return;pickSel=r.dataset.n;drawList()};
+$('plist').ondblclick=e=>{const r=e.target.closest('tr[data-n]');if(!r)return;pickSel=r.dataset.n;$('p-ok').click()};
+$('p-ok').onclick=go(async()=>{if(!pickSel)return;const n=pickSel;closePicker();await reconnectAs(n)});
+$('p-no').onclick=closePicker;
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closePicker()});
+async function runDetect(auto){
+  const d=await api('/api/detect');renderDet(d);
+  const c=d.candidates;
+  if(!c.length){log('detect: '+(d.family||'no known ID')+'; no database match - see the detail panel','i');return}
+  log('detect: '+d.family+(d.flash_kb?', '+d.flash_kb+' KiB':'')+', '+c.length+' candidate(s)','o');
+  if(auto&&c.length===1&&$('autore').checked){log('single match, reconnecting as '+c[0].name);await reconnectAs(c[0].name);return}
+  openPicker(d)}
+$('detb').onclick=go(async()=>{need();await runDetect(false)});
+
+// memory
+function render(addr,h){let o='';for(let i=0;i<h.length;i+=32){const row=h.slice(i,i+32);let hx='',as='';
+  for(let j=0;j<row.length;j+=2){const b=parseInt(row.substr(j,2),16);hx+=row.substr(j,2)+' ';as+=(b>=32&&b<127)?String.fromCharCode(b):'.'}
+  o+=hex8(addr+i/2)+'  '+hx.padEnd(48)+' '+as.replace(/&/g,'&amp;').replace(/</g,'&lt;')+'\n'}return o}
+$('m-read').onclick=go(async()=>{need();const r=await api('/api/read',{addr:$('m-addr').value,len:$('m-len').value});$('m-view').innerHTML=render(r.addr,r.hex)});
+$('m-write').onclick=go(async()=>{need();const r=await api('/api/write',{addr:$('m-addr').value,hex:$('m-hex').value});log(r.message,r.stuck?'o':'e');$('m-read').click()});
+const fe=(dry)=>go(async()=>{need();
+  const r=await api('/api/editflash',{addr:$('m-addr').value,hex:$('m-hex').value,text:$('m-text').checked?1:0,no_backup:$('m-bak').checked?0:1,dry_run:dry?1:0,run:0});
+  log(r.message,dry?'i':'o');if(!dry){const n=$('m-text').checked?$('m-hex').value.length:Math.ceil($('m-hex').value.replace(/0x|[\s,:-]/gi,'').length/2);
+    $('m-len').value=Math.max(+$('m-len').value||0,n+16);$('m-read').click()}});
+$('m-fprev').onclick=fe(true);
+$('m-flash').onclick=fe(false);
+$('d-go').onclick=go(async()=>{need();
+  const q=new URLSearchParams({t:TOK,addr:$('d-addr').value,max:$('d-max').value,trim:$('d-trim').checked?1:0});
+  log('dumping from '+$('d-addr').value+' to end of device ...');
+  busy++;try{const r=await fetch('/api/dumpbin?'+q);
+    if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.error||r.statusText)}
+    const b=await r.blob(),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=r.headers.get('X-Filename')||'dump.bin';a.click();
+    log('dump bin: '+r.headers.get('X-Dump-Info'),'o')}
+  catch(e){log(e.message,'e')}finally{busy--}});
+$('m-dump').onclick=()=>{try{need()}catch(e){return}
+  const q=new URLSearchParams({t:TOK,addr:$('m-addr').value,len:$('m-len').value});
+  log('dumping '+$('m-len').value+' bytes from '+$('m-addr').value+' ...');
+  const a=document.createElement('a');a.href='/api/dump?'+q;a.click()};
+
+// flash / files
+function file(){const f=$('f-file').files[0];if(!f){log('choose a file first','e');throw new Error('nf')}return f}
+$('f-file').onchange=()=>{const f=$('f-file').files[0];$('f-info').textContent=f?f.size+' bytes':''};
+const opts=()=>({addr:$('f-addr').value,run:$('f-run').checked?1:0,no_backup:$('f-bak').checked?0:1});
+function regions(r){$('f-regions').innerHTML=(r||[]).map(x=>'0x'+hex8(x.start)+' .. 0x'+hex8(x.end)+'  ('+(x.end-x.start)+' bytes)').join('<br>')}
+async function withFile(path,extra,okc='o'){need();const f=file();const r=await api(path,{name:f.name,...opts(),...extra},await f.arrayBuffer());
+  if(r.regions)regions(r.regions);log(r.message,r.match===false?'e':okc);return r}
+$('f-sprev').onclick=go(()=>withFile('/api/sync',{dry_run:1},'i'));
+$('f-sync').onclick=go(()=>withFile('/api/sync',{}));
+$('f-patch').onclick=go(()=>withFile('/api/patch',{}));
+$('f-prog').onclick=go(()=>withFile('/api/flash',{chip_erase:$('f-ce').checked?1:0}));
+$('f-ver').onclick=go(()=>withFile('/api/verify',{}));
+$('f-ram').onclick=go(()=>withFile('/api/load',{}));
+$('f-erase').onclick=go(async()=>{need();if(!confirm('Erase ALL flash on the device? The firmware will be lost unless you have a dump.'))return;
+  await api('/api/erase_all');log('chip erased','o')});
+
+// core
+for(const [id,p,x] of [['c-halt','halt'],['c-run','run'],['c-step','step'],['c-reset','reset'],['c-rh','reset',{halt:1}]])
+  $(id).onclick=go(async()=>{need();await api('/api/'+p,x||{});log(p+(x?' & halt':'')+' ok','o');await refresh();if(p!=='run'&&p!=='reset'||x)$('c-reg').click()});
+$('c-reg').onclick=go(async()=>{need();const r=await api('/api/regs');
+  $('c-tbl').innerHTML=r.map(x=>'<tr><th>'+x.name+'</th><td><input class="mono" data-n="'+x.name+'" value="0x'+x.value+'"></td></tr>').join('')});
+$('c-tbl').onkeydown=e=>{if(e.key==='Enter'&&e.target.dataset.n)go(async()=>{await api('/api/setreg',{name:e.target.dataset.n,value:e.target.value});log(e.target.dataset.n+' = '+e.target.value,'o')})()};
+
+// registers
+$('r-scb').onclick=go(async()=>{need();const r=await api('/api/scb');
+  $('r-tbl').innerHTML='<tr><th>name</th><th>address</th><th>value</th></tr>'+r.map(x=>'<tr><td>'+x.name+'</td><td class="mono">'+x.addr+'</td><td class="mono">'+x.value+'</td></tr>').join('')});
+$('r-rd').onclick=go(async()=>{need();const r=await api('/api/word',{addr:$('r-addr').value});$('r-val').value='0x'+r.value;log($('r-addr').value+' = 0x'+r.value)});
+$('r-wr').onclick=go(async()=>{need();await api('/api/setword',{addr:$('r-addr').value,value:$('r-val').value});log('wrote '+$('r-val').value+' to '+$('r-addr').value,'o')});
+
+probes().catch(()=>{});loadChips();refresh().catch(()=>{});
+</script></body></html>
