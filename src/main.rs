@@ -183,6 +183,8 @@ enum Cmd {
     Detect,
     /// Dump common Cortex-M system registers (CPUID, VTOR, CFSR...)
     Scb,
+    /// Read and decode the flash controller status registers (TM32 flash @ 0x4001D000)
+    FlashStat,
     /// Start the graphical interface (a local web page opened in your browser)
     Gui {
         #[arg(long, default_value_t = 7878)]
@@ -735,6 +737,17 @@ pub(crate) struct WriteStats {
     pub total: u64,
     pub erased: u64,
     pub programmed: u64,
+    /// Erase sectors / program pages of the current operation, in order:
+    /// (address, size). Captured from the Initialized event so that every
+    /// progress event can be reported with the address it belongs to.
+    pub sectors: Vec<(u64, u64)>,
+    pub pages: Vec<(u64, u64)>,
+    pub erase_idx: usize,
+    pub program_idx: usize,
+    /// Set on failure: "erase failed on sector 0x..."/"program failed on page 0x...".
+    /// The cursor points AT the failing page, because a page only reports
+    /// success after it is done.
+    pub failed_at: Option<String>,
 }
 
 impl WriteStats {
@@ -746,7 +759,23 @@ impl WriteStats {
     }
 }
 
-/// Build a probe-rs progress reporter that prints how much is erased/programmed.
+/// Take the next (address, size) entry whose size matches the event, and
+/// return the index just past it. Falls back to (0, idx) when the lists and
+/// events somehow disagree.
+fn take_layout_entry(list: &[(u64, u64)], idx: usize, size: u64) -> (u64, usize) {
+    let mut i = idx;
+    while i < list.len() && list[i].1 != size {
+        i += 1;
+    }
+    if i < list.len() {
+        (list[i].0, i + 1)
+    } else {
+        (0, idx)
+    }
+}
+
+/// Build a probe-rs progress reporter that prints each erased sector and each
+/// programmed page WITH ITS ADDRESS, and records where the operation stopped.
 /// The returned state can be read after a failure to report how far it got.
 pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats>>) {
     let stats = Arc::new(Mutex::new(WriteStats {
@@ -757,38 +786,75 @@ pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats
     let progress = FlashProgress::new(move |event| {
         let Ok(mut s) = seen.lock() else { return };
         match event {
+            ProgressEvent::Initialized { flash_layout } => {
+                s.sectors = flash_layout
+                    .sectors()
+                    .iter()
+                    .map(|x| (x.address(), x.size()))
+                    .collect();
+                s.pages = flash_layout
+                    .pages()
+                    .iter()
+                    .map(|x| (x.address(), x.size() as u64))
+                    .collect();
+                eprintln!(
+                    "  layout: {} erase sector(s), {} program page(s) to touch",
+                    s.sectors.len(),
+                    s.pages.len()
+                );
+            }
             ProgressEvent::StartedErasing => {
                 eprintln!("  erase: starting ({} bytes queued)", s.total)
             }
             ProgressEvent::SectorErased { size, .. } => {
+                let (addr, next) = take_layout_entry(&s.sectors, s.erase_idx, size);
+                s.erase_idx = next;
                 s.erased += size;
-                eprintln!("  erase: {} bytes done", s.erased);
+                eprintln!(
+                    "  erase: {addr:#010x}..{:#010x} erased ({}/{total} bytes)",
+                    addr + size,
+                    s.erased,
+                    total = s.total
+                );
             }
             ProgressEvent::FinishedErasing => {
                 eprintln!("  erase: finished, {} bytes", s.erased)
+            }
+            ProgressEvent::FailedErasing => {
+                let addr = s.sectors.get(s.erase_idx).map(|x| x.0).unwrap_or(0);
+                s.failed_at = Some(format!("erase failed on sector {addr:#x}"));
+                eprintln!(
+                    "  erase: FAILED after {} bytes (failing sector {addr:#010x})",
+                    s.erased
+                )
             }
             ProgressEvent::StartedProgramming { length } => {
                 s.total = length;
                 eprintln!("  program: starting, {length} bytes");
             }
             ProgressEvent::PageProgrammed { size, .. } => {
-                s.programmed += size as u64;
-                let before = s.programmed - size as u64;
-                // one line per 4 KiB boundary, plus the final line
-                if s.programmed / 4096 != before / 4096 || s.programmed >= s.total {
-                    eprintln!("  program: {}/{} bytes", s.programmed, s.total);
-                }
+                let size = size as u64;
+                let (addr, next) = take_layout_entry(&s.pages, s.program_idx, size);
+                s.program_idx = next;
+                s.programmed += size;
+                eprintln!(
+                    "  program: page {addr:#010x}..{:#010x} done ({}/{total} bytes)",
+                    addr + size,
+                    s.programmed,
+                    total = s.total
+                );
             }
             ProgressEvent::FinishedProgramming => {
                 eprintln!("  program: finished, {} bytes", s.programmed)
             }
-            ProgressEvent::FailedErasing => {
-                eprintln!("  erase: FAILED after {} bytes", s.erased)
+            ProgressEvent::FailedProgramming => {
+                let addr = s.pages.get(s.program_idx).map(|x| x.0).unwrap_or(0);
+                s.failed_at = Some(format!("program failed on page {addr:#x}"));
+                eprintln!(
+                    "  program: FAILED on page {addr:#010x} after {}/{} bytes",
+                    s.programmed, s.total
+                )
             }
-            ProgressEvent::FailedProgramming => eprintln!(
-                "  program: FAILED after {}/{} bytes",
-                s.programmed, s.total
-            ),
             ProgressEvent::DiagnosticMessage { message } => eprintln!("  algo: {message}"),
             _ => {}
         }
@@ -797,10 +863,88 @@ pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats
 }
 
 pub(crate) fn write_stats_text(stats: &Arc<Mutex<WriteStats>>) -> String {
-    stats
+    let mut text = stats
         .lock()
         .map(|s| s.summary())
-        .unwrap_or_else(|_| "progress unavailable".into())
+        .unwrap_or_else(|_| "progress unavailable".into());
+    if let Ok(s) = stats.lock() {
+        if let Some(f) = &s.failed_at {
+            text.push_str(&format!(", {f}"));
+        }
+    }
+    text
+}
+
+/// Read the TM32's flash controller registers and decode them, so a failed
+/// erase/program says WHY. Register map and bit meanings follow the vendor
+/// firmware's own flash driver (flash 0x08001000..0x08001160 of
+/// dump_08000000_10000.bin):
+///   SR  0x4001D00C: bit0 busy, bit2/bit4 error flags, bit5 op-done (write-1-to-clear)
+///   CR  0x4001D010: bit4 program, bit5 erase-mode, bit6 start, bit7 lock, bit28 init flag
+///   AR  0x4001D014: last address written by the algorithm
+pub(crate) fn flash_status_report(session: &mut Session) -> String {
+    let mut core = match session.core(0) {
+        Ok(c) => c,
+        Err(e) => return format!("flash status unavailable ({e:#})"),
+    };
+    let Ok(sr) = core.read_word_32(0x4001_D00C) else {
+        return "flash controller (0x4001D00C) not readable - the debug link is down or the core is locked".into();
+    };
+    let cr = core.read_word_32(0x4001_D010).unwrap_or(0);
+    let ar = core.read_word_32(0x4001_D014).ok();
+
+    let mut flags: Vec<String> = Vec::new();
+    if sr & 0x01 != 0 {
+        flags.push("BUSY(bit0)".into());
+    }
+    if sr & 0x04 != 0 {
+        flags.push("PGERR-type error (bit2: e.g. programming a word that is not erased)".into());
+    }
+    if sr & 0x10 != 0 {
+        flags.push("WRPERR-type error (bit4: e.g. write-protected target)".into());
+    }
+    if sr & 0x20 != 0 {
+        flags.push("EOP/done (bit5, pending ack)".into());
+    }
+    if flags.is_empty() {
+        flags.push("clean".into());
+    }
+    let mut out = format!("flash status: SR(0x4001d00c)={sr:#010x} = {}", flags.join(", "));
+
+    let mut cflags: Vec<String> = Vec::new();
+    if cr & 0x02 != 0 {
+        cflags.push("bit1".into());
+    }
+    if cr & 0x10 != 0 {
+        cflags.push("PG(program)".into());
+    }
+    if cr & 0x20 != 0 {
+        cflags.push("erase-mode".into());
+    }
+    if cr & 0x40 != 0 {
+        cflags.push("STRT(start)".into());
+    }
+    if cr & 0x80 != 0 {
+        cflags.push("LOCKED".into());
+    }
+    if cr & 0x1000_0000 != 0 {
+        cflags.push("bit28".into());
+    }
+    out.push_str(&format!(
+        "; CR(0x4001d010)={cr:#010x} = {}",
+        if cflags.is_empty() {
+            "idle".to_string()
+        } else {
+            cflags.join(", ")
+        }
+    ));
+    if let Some(v) = ar {
+        out.push_str(&format!("; AR(0x4001d014)={v:#010x}"));
+    }
+    if sr & 0x14 != 0 {
+        out.push_str("  >>> the flash controller reports an ERROR flag: the last operation failed.");
+    }
+    out
 }
 
 pub(crate) fn write_regions(
@@ -828,13 +972,16 @@ pub(crate) fn write_regions(
     o.verify = true;
     let (progress, stats) = write_progress(total);
     o.progress = Some(progress);
-    loader.commit(session, o).with_context(|| {
-        format!(
-            "flash programming failed ({}). If this is a generic core (Cortex-M0/M0+), it has no flash \
-             algorithm - use a real --chip or --chip-file",
-            write_stats_text(&stats)
-        )
-    })?;
+    if let Err(e) = loader.commit(session, o) {
+        let text = write_stats_text(&stats);
+        let diag = flash_status_report(session);
+        let msg = format!(
+            "flash programming failed ({text}). {diag}   \
+             The already-erased sectors stay erased and the already-written pages stay written; \
+             running the same write/sync again resumes safely - pages already written are skipped."
+        );
+        return Err(anyhow::Error::from(e).context(msg));
+    }
     eprintln!("write: done, {total} bytes verified");
     if run {
         session.core(0)?.reset()?;
@@ -912,6 +1059,10 @@ fn main() -> Result<()> {
         }
         Cmd::Detect => {
             detect::detect(&mut session)?.print();
+            return Ok(());
+        }
+        Cmd::FlashStat => {
+            println!("{}", flash_status_report(&mut session));
             return Ok(());
         }
         Cmd::Dump {

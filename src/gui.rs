@@ -164,7 +164,22 @@ pub fn run(port: u16, no_browser: bool, default_chip: &str) -> Result<()> {
                 );
             }
             Err(e) => {
-                let msg = format!("{e:#}");
+                let mut msg = format!("{e:#}");
+                // The cheap CMSIS-DAP probes drop the link now and then
+                // (JtagNoDeviceConnected / SwdDpError). A dead session stays
+                // dead: drop it so the next request reconnects cleanly.
+                if msg.contains("JtagNoDeviceConnected")
+                    || msg.contains("NoDeviceConnected")
+                    || msg.contains("SwdDpError")
+                    || msg.contains("probe does not support")
+                    || msg.contains("USB")
+                {
+                    st.session = None;
+                    msg.push_str(
+                        "  -- the probe lost the target: check power and the SWDIO/SWCLK/GND \
+                         wiring, then press Connect again; sync resumes where it stopped",
+                    );
+                }
                 eprintln!("error on {path}: {msg}");
                 let _ = req.respond(
                     Response::from_string(json!({ "error": msg }).to_string())
