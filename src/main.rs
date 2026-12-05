@@ -1075,7 +1075,7 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
     // 3b. dump the controller's own registers - option/WRP registers often live here
     out.push("  flash controller register block (non-zero words):".into());
     let mut a = 0x4001_D000u64;
-    while a < 0x4001_D080 {
+    while a < 0x4001_D100 {
         match core.read_word_32(a) {
             Ok(v) if v != 0 => out.push(format!("    {a:#010x}: {v:08x}")),
             Ok(_) => {}
@@ -1087,14 +1087,25 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         a += 4;
     }
 
-    // 3c. F1-style option bytes in the information block
-    let mut ob = [0u8; 32];
-    match core.read_8(0x1FFF_F800, &mut ob) {
+    // 3c. option bytes in the information block (F1-style base 0x1FFFF800)
+    let mut ob = [0u8; 128];
+    match core.read_8(0x1FFF_F7F8, &mut ob) {
         Ok(_) => {
-            out.push("  option bytes @0x1FFFF800 (RDP/USER/DATA/WRP0/WRP1 + complements):".into());
-            push_hex_lines(&mut out, 0x1FFF_F800, &ob);
+            out.push("  information block @0x1FFFF7F8 (option bytes + neighbours):".into());
+            push_hex_lines(&mut out, 0x1FFF_F7F8, &ob);
         }
-        Err(_) => out.push("  option bytes @0x1FFFF800 not readable on this part".into()),
+        Err(_) => out.push("  information block @0x1FFFF7F8 not readable on this part".into()),
+    }
+
+    // 3d. G05x-style option area (44 bytes: OPTR1 OPTR2 PCRAS PCRAE PCRBS PCRBE
+    //     WRPAS WRPAE WRPBS WRPBE SEC) - the Hitenx family documents it there
+    let mut ob2 = [0u8; 44];
+    match core.read_8(0x1FFF_0000, &mut ob2) {
+        Ok(_) => {
+            out.push("  option area @0x1FFF0000 (G05x layout, 44 bytes):".into());
+            push_hex_lines(&mut out, 0x1FFF_0000, &ob2);
+        }
+        Err(_) => out.push("  option area @0x1FFF0000 not readable on this part".into()),
     }
 
     // 4. program one word, exactly like the vendor's word-program routine:
