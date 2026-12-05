@@ -159,6 +159,9 @@ enum Cmd {
         addr: u64,
         #[arg(long)]
         no_backup: bool,
+        /// Use the probe-rs flash loader instead of direct controller writes
+        #[arg(long)]
+        loader: bool,
         #[arg(long)]
         run: bool,
     },
@@ -176,6 +179,11 @@ enum Cmd {
         dry_run: bool,
         #[arg(long)]
         no_backup: bool,
+        /// Use the probe-rs flash loader instead of direct controller writes
+        /// (the loader resets the chip; on this target it usually needs a
+        /// power cycle after every attempt)
+        #[arg(long)]
+        loader: bool,
         #[arg(long)]
         run: bool,
     },
@@ -220,7 +228,7 @@ fn open(cli: &Cli) -> Result<Session> {
             eprint!("\r  attempt {i}/{tries}   ");
         }
     };
-    let (s, n, halted) = open_session_retry(
+    let (mut s, n, halted) = open_session_retry(
         &cli.chip,
         cli.probe,
         cli.under_reset,
@@ -235,6 +243,9 @@ fn open(cli: &Cli) -> Result<Session> {
             if halted { ", core halted" } else { "" }
         );
     }
+    // The firmware puts the chip into deep sleep ~13 s after losing interest;
+    // a halted core cannot sleep, and a defused watchdog cannot fire.
+    defuse_watchdog(&mut s);
     Ok(s)
 }
 
@@ -624,6 +635,7 @@ pub(crate) fn edit_flash(
     backup: bool,
     run: bool,
     dry_run: bool,
+    use_loader: bool,
 ) -> Result<String> {
     if data.is_empty() {
         bail!("no bytes given");
@@ -677,7 +689,7 @@ pub(crate) fn edit_flash(
     if backup {
         note = format!(" Backup: {}.", save_backup(ws, &win)?);
     }
-    write_regions(session, &[(addr, data)], run)?;
+    write_regions(session, &[(addr, data)], run, use_loader)?;
     Ok(format!("wrote {plan}. Verified.{note}"))
 }
 
@@ -991,9 +1003,10 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
     const SR: u64 = 0x4001_D00C;
     const CR: u64 = 0x4001_D010;
     const AR: u64 = 0x4001_D014;
-    let mut core = session.core(0)?;
-    core.halt(Duration::from_millis(500)).ok();
     let mut out: Vec<String> = Vec::new();
+    session.core(0)?.halt(Duration::from_millis(500)).ok();
+    defuse_watchdog(session);
+    let mut core = session.core(0)?;
 
     let status_line = |label: &str, sr: u32, cr: u32| -> String {
         format!(
@@ -1174,6 +1187,223 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
 }
 
 pub(crate) fn write_regions(
+    session: &mut Session,
+    regions: &[(u64, &[u8])],
+    run: bool,
+    use_loader: bool,
+) -> Result<()> {
+    if use_loader {
+        return write_regions_loader(session, regions, run);
+    }
+    write_regions_direct(session, regions)?;
+    if run {
+        session.core(0)?.reset()?;
+    }
+    Ok(())
+}
+
+/// Erase + program + verify pages by driving the flash controller straight
+/// over SWD - the same path `flashtest` proved works on this chip. Unlike the
+/// probe-rs loader this never resets the core, so the watchdog defusing
+/// survives and a failure does not wedge the target into a power-cycle-only
+/// state. Failures leave the device readable; re-running the same write
+/// resumes (already-correct pages are detected and skipped).
+pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]) -> Result<()> {
+    use std::collections::BTreeMap;
+
+    let total: u64 = parts.iter().map(|(_, d)| d.len() as u64).sum();
+    eprintln!("write (direct): {total} bytes in {} region(s)", parts.len());
+    let flash = session
+        .target()
+        .flash_algorithms
+        .iter()
+        .find(|a| !a.flash_properties.sectors.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "this chip definition has no flash algorithm (generic cores cannot write flash; \
+                 connect with a real chip name or a chip file)"
+            )
+        })?
+        .clone();
+    let page = (flash.flash_properties.page_size as u64).max(16);
+    let span = flash.flash_properties.address_range.clone();
+    for (a, d) in parts {
+        if !span.contains(a) || !span.contains(&(a + d.len() as u64 - 1)) {
+            bail!(
+                "this chip definition has no flash at {:#x}..{:#x} (flash is {:#x}..{:#x})",
+                a,
+                a + d.len() as u64,
+                span.start,
+                span.end
+            );
+        }
+    }
+
+    session.core(0)?.halt(Duration::from_millis(500)).ok();
+    defuse_watchdog(session);
+    let mut core = session.core(0)?;
+
+    // Assemble the touched pages: new data where the write covers them,
+    // device content for the preserved head/tail bytes around each region.
+    let mut pages: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    let mut covered: BTreeMap<u64, Vec<bool>> = BTreeMap::new();
+    for (a, d) in parts {
+        let mut off = 0usize;
+        while off < d.len() {
+            let addr = a + off as u64;
+            let ps = addr - addr % page;
+            let in_page = (addr - ps) as usize;
+            let chunk = (d.len() - off).min(page as usize - in_page);
+            let pd = pages
+                .entry(ps)
+                .or_insert_with(|| vec![0xFF; page as usize]);
+            let cm = covered
+                .entry(ps)
+                .or_insert_with(|| vec![false; page as usize]);
+            pd[in_page..in_page + chunk].copy_from_slice(&d[off..off + chunk]);
+            cm[in_page..in_page + chunk].fill(true);
+            off += chunk;
+        }
+    }
+    // Fill the preserved bytes from a fresh device read (once per page).
+    let mut dev = vec![0u8; page as usize];
+    for (&ps, pd) in pages.iter_mut() {
+        let cm = &covered[&ps];
+        if cm.iter().all(|c| *c) {
+            continue;
+        }
+        core.read_8(ps, &mut dev).with_context(|| {
+            format!("preserving untouched bytes of page {ps:#x}: read failed")
+        })?;
+        let kept = cm.iter().filter(|c| !*c).count();
+        for i in 0..page as usize {
+            if !cm[i] {
+                pd[i] = dev[i];
+            }
+        }
+        eprintln!(
+            "  direct: page {ps:#010x}: {kept} untouched neighbour bytes preserved from the device"
+        );
+    }
+
+    fl_unlock(&mut core)?;
+    let mut done = 0usize;
+    let n_pages = pages.len();
+    for (ps, pd) in pages {
+        // keep the (defused) watchdog refreshed on long runs
+        if done % 8 == 0 {
+            let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
+        }
+        // Resume friendliness: a page that already matches is left alone.
+        core.read_8(ps, &mut dev).with_context(|| format!("read page {ps:#x}"))?;
+        if dev == pd {
+            eprintln!("  direct: page {ps:#010x} already matches, skipped ({done}/{n_pages})");
+            done += 1;
+            continue;
+        }
+        fl_erase_page(&mut core, ps)
+            .with_context(|| format!("erasing page {ps:#010x}"))?;
+        fl_program_page(&mut core, ps, &pd)
+            .with_context(|| format!("programming page {ps:#010x}"))?;
+        core.read_8(ps, &mut dev).with_context(|| format!("verifying page {ps:#x}"))?;
+        if dev != pd {
+            let bad: Vec<usize> = (0..dev.len())
+                .filter(|&i| dev[i] != pd[i])
+                .take(4)
+                .collect();
+            eprintln!("  readback mismatch at page {ps:#010x}:");
+            hexdump(ps, &dev[..64.min(dev.len())]);
+            bail!(
+                "page {ps:#010x} did not take the programmed data (first mismatches at byte {} of the page; \
+                 flash may be re-locking or the link dropped mid-page)",
+                bad.first().map(|i| format!("{i:#x}")).unwrap_or_default()
+            );
+        }
+        done += 1;
+        eprintln!(
+            "  direct: page {ps:#010x} erased, programmed, verified ({done}/{n_pages}, {} bytes)",
+            (done as u64 * page / 1024)
+        );
+    }
+    eprintln!("write (direct): done, all pages verified");
+    Ok(())
+}
+
+/// Extend/defuse the independent watchdog right after halting: the vendor's
+/// own flash driver does this in its Init (prescaler 256 + RLR 4095 = ~33 s).
+/// Harmless when the IWDG is not running; buys the whole flash session time.
+pub(crate) fn defuse_watchdog(session: &mut Session) {
+    let Ok(mut core) = session.core(0) else {
+        return;
+    };
+    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // IWDG KR: refresh
+    let _ = core.write_word_32(0x4000_3000, 0x0000_5555); // KR: unlock PR/RLR
+    let _ = core.write_word_32(0x4000_3004, 6);          // PR: LSI/256
+    let _ = core.write_word_32(0x4000_3008, 0x0FFF);     // RLR: ~33 s
+}
+
+fn fl_unlock(core: &mut probe_rs::Core) -> Result<()> {
+    core.write_word_32(0x4001_D004, 0x4567_0123)?;
+    core.write_word_32(0x4001_D004, 0xCDEF_89AB)?;
+    Ok(())
+}
+
+fn fl_wait_ready(core: &mut probe_rs::Core, what: &str) -> Result<u32> {
+    let mut last = 0u32;
+    for _ in 0..100_000 {
+        last = core.read_word_32(0x4001_D00C)?;
+        if last & 0x01 == 0 {
+            return Ok(last);
+        }
+    }
+    bail!("{what}: flash stayed BUSY the whole poll window (SR={last:08x})")
+}
+
+fn fl_erase_page(core: &mut probe_rs::Core, addr: u64) -> Result<()> {
+    fl_unlock(core)?;
+    let cr = core.read_word_32(0x4001_D010)?;
+    core.write_word_32(0x4001_D010, (cr & !0x23) | 0x02)?; // PER, clear PG/OPTER
+    core.write_word_32(0x4001_D014, addr as u32)?;         // AR = page address
+    let cr = core.read_word_32(0x4001_D010)?;
+    core.write_word_32(0x4001_D010, cr | 0x40)?;           // STRT
+    let sr = fl_wait_ready(core, "page erase")?;
+    if sr & 0x14 != 0 {
+        bail!("flash failure state SR={sr:08x} (bit2/bit4): erase rejected");
+    }
+    if sr & 0x20 != 0 {
+        core.write_word_32(0x4001_D00C, sr)?;              // ack EOP (w1c)
+    }
+    let cr = core.read_word_32(0x4001_D010)?;
+    core.write_word_32(0x4001_D010, cr & !0x02)?;          // CR &= ~PER
+    Ok(())
+}
+
+fn fl_program_page(core: &mut probe_rs::Core, addr: u64, data: &[u8]) -> Result<()> {
+    fl_unlock(core)?;
+    let cr = core.read_word_32(0x4001_D010)?;
+    core.write_word_32(0x4001_D010, (cr & !0x23) | 0x01)?; // PG, clear PER/OPTER
+    for (i, w) in data.chunks(4).enumerate() {
+        let mut b = [0xFF; 4];
+        b[..w.len()].copy_from_slice(w);
+        core.write_word_32(addr + (i * 4) as u64, u32::from_le_bytes(b))?;
+        let sr = fl_wait_ready(core, "word program")?;
+        if sr & 0x14 != 0 {
+            bail!(
+                "flash failure state SR={sr:08x} (bit2/bit4) at {:#x}: program rejected",
+                addr + (i * 4) as u64
+            );
+        }
+    }
+    let sr = core.read_word_32(0x4001_D00C)?;
+    if sr & 0x20 != 0 {
+        core.write_word_32(0x4001_D00C, sr)?;              // ack EOP once per page
+    }
+    let cr = core.read_word_32(0x4001_D010)?;
+    core.write_word_32(0x4001_D010, cr & !0x01)?;          // CR &= ~PG
+    Ok(())
+}
+
+fn write_regions_loader(
     session: &mut Session,
     regions: &[(u64, &[u8])],
     run: bool,
@@ -1431,7 +1661,7 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                edit_flash(&mut session, *addr, &bytes, !*no_backup, *run, *dry_run)?
+                edit_flash(&mut session, *addr, &bytes, !*no_backup, *run, *dry_run, false)?
             );
             return Ok(());
         }
@@ -1439,6 +1669,7 @@ fn main() -> Result<()> {
             file,
             addr,
             no_backup,
+            loader,
             run,
         } => {
             let data = std::fs::read(file)?;
@@ -1447,7 +1678,7 @@ fn main() -> Result<()> {
                 let old = read_mem(&mut session, *addr, data.len() as u64)?;
                 save_backup(*addr, &old)?;
             }
-            write_regions(&mut session, &[(*addr, &data)], *run)?;
+            write_regions(&mut session, &[(*addr, &data)], *run, *loader)?;
             println!(
                 "patched {} bytes at {:#x} (sector neighbours preserved, verified)",
                 data.len(),
@@ -1461,6 +1692,7 @@ fn main() -> Result<()> {
             gap,
             dry_run,
             no_backup,
+            loader,
             run,
         } => {
             let new = std::fs::read(file)?;
@@ -1496,7 +1728,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|(s, e)| (addr + *s as u64, &new[*s..*e]))
                 .collect();
-            write_regions(&mut session, &parts, *run)?;
+            write_regions(&mut session, &parts, *run, *loader)?;
             println!("done, verified");
             return Ok(());
         }

@@ -255,11 +255,18 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 flag("halt"),
                 None,
             ) {
-                Ok((s, n, halted)) => {
+                Ok((mut s, n, halted)) => {
+                    // The firmware deep-sleeps ~13 s after losing interest and
+                    // SWD dies with it; a halted core cannot sleep, and a
+                    // defused watchdog cannot fire. Do both right away.
+                    if !halted {
+                        let _ = s.core(0).and_then(|mut c| c.halt(T));
+                    }
+                    crate::defuse_watchdog(&mut s);
                     st.session = Some(s);
                     st.chip = chip;
                     return Ok(Reply::Json(
-                        json!({ "ok": true, "attempts": n, "halted": halted }),
+                        json!({ "ok": true, "attempts": n, "halted": true }),
                     ));
                 }
                 // a failed multi-try chunk is not an error: the page keeps trying until its total is used up
@@ -402,6 +409,7 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 !flag("no_backup"),
                 flag("run"),
                 flag("dry_run"),
+                flag("loader"),
             )?;
             Ok(Reply::Json(json!({ "message": msg })))
         }
@@ -577,7 +585,7 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 let old = read_mem(s, a, body.len() as u64)?;
                 msg = format!(" Backup: {}.", save_backup(a, &old)?);
             }
-            write_regions(s, &[(a, &body)], flag("run"))?;
+            write_regions(s, &[(a, &body)], flag("run"), flag("loader"))?;
             Ok(Reply::Json(
                 json!({ "message": format!("patched {} bytes at {a:#x}, verified.{msg}", body.len()) }),
             ))
@@ -614,7 +622,7 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 .iter()
                 .map(|(x, y)| (a + *x as u64, &body[*x..*y]))
                 .collect();
-            write_regions(s, &parts, flag("run"))?;
+            write_regions(s, &parts, flag("run"), flag("loader"))?;
             Ok(Reply::Json(
                 json!({ "regions": list, "message": format!("wrote {} region(s), {total} bytes, verified.{extra}", regs.len()) }),
             ))
