@@ -106,6 +106,10 @@ td input{width:110px}
   <h3>Whole image</h3>
   <div class="row"><button class="p" id="f-prog">Program (.elf / .hex / .bin)</button><button id="f-ver">Verify against device</button>
     <button id="f-ram">Load file to RAM / memory</button><button class="d" id="f-erase">Mass erase&hellip;</button></div>
+  <h3>Direct flash controller test</h3>
+  <div class="row"><label>Scratch page</label><input id="f-testaddr" class="mono" value="0x0800C000" size="12">
+    <button id="f-test" title="Drives the flash controller directly: unlocks both key registers, erases ONE page, reads it back, programs one word, reads it back. Do not point it at data you care about.">Flash test: erase + readback</button></div>
+  <pre class="hex mono" id="f-testout" style="max-height:180px">Run this before writing real data: it proves the erase and program actually change the flash cells. If it reports "still LOCKED" or "DID NOT STICK", the chip file's unlock path needs adjusting.</pre>
   <div class="note">Typical flow: Memory &rarr; Save as .bin (full backup) &rarr; edit the .bin &rarr; here: preview differences &rarr; write only differences &rarr; verify.<br>
   Programming needs a chip with a flash algorithm (named chip, or a chip file). A generic core such as Cortex-M0+ can read, dump and step only.</div>
 </section>
@@ -120,10 +124,13 @@ td input{width:110px}
 <section class="tab" id="t-regs">
   <div class="row"><button class="p" id="r-scb">Read system registers</button><span class="note" id="r-core"></span></div>
   <table id="r-tbl"></table>
+  <h3>Flash controller status <span id="r-flock"></span></h3>
+  <div class="row"><button id="r-fstat">Read flash status</button></div>
+  <div class="note mono" id="r-fstat-out">Not read yet - press a button above. Shows whether main flash is LOCKED (erase/program would be silently ignored).</div>
   <h3>Any 32-bit register</h3>
   <div class="row"><label>Address</label><input id="r-addr" class="mono" value="0x40022000" size="12">
     <button id="r-rd">Read</button><input id="r-val" class="mono" size="12" placeholder="value"><button id="r-wr">Write</button></div>
-  <div class="note">Use this for flash option bytes and peripheral registers: look the address up in the chip's reference manual. M0/M0+ have no CFSR/HFSR.</div>
+  <div class="note">Use this for flash option bytes and peripheral registers: look the address up in the chip's reference manual. M0/M0+ have no CFSR/HFSR. Flash controller: KEYR 0x4001D004, OPTKEYR 0x4001D008, SR 0x4001D00C, CR 0x4001D010, AR 0x4001D014.</div>
 </section>
 </main>
 <div id="log" class="mono"></div>
@@ -305,9 +312,31 @@ $('c-tbl').onkeydown=e=>{if(e.key==='Enter'&&e.target.dataset.n)go(async()=>{awa
 
 // registers
 $('r-scb').onclick=go(async()=>{need();const r=await api('/api/scb');
-  $('r-tbl').innerHTML='<tr><th>name</th><th>address</th><th>value</th></tr>'+r.map(x=>'<tr><td>'+x.name+'</td><td class="mono">'+x.addr+'</td><td class="mono">'+x.value+'</td></tr>').join('')});
+  $('r-tbl').innerHTML='<tr><th>name</th><th>address</th><th>value</th></tr>'+r.map(x=>'<tr><td>'+x.name+'</td><td class="mono">'+x.addr+'</td><td class="mono">'+x.value+'</td></tr>').join('');
+  fstat()});
 $('r-rd').onclick=go(async()=>{need();const r=await api('/api/word',{addr:$('r-addr').value});$('r-val').value='0x'+r.value;log($('r-addr').value+' = 0x'+r.value)});
 $('r-wr').onclick=go(async()=>{need();await api('/api/setword',{addr:$('r-addr').value,value:$('r-val').value});log('wrote '+$('r-val').value+' to '+$('r-addr').value,'o')});
+
+// flash controller status (Registers tab)
+async function fstat(){
+  try{const f=await api('/api/flashstat');
+    $('r-flock').innerHTML=(f.locked===null||f.locked===undefined)?''
+      :(f.locked?' <span style="color:var(--bad)"><b>&nbsp;&mdash;&nbsp;FLASH LOCKED</b> (erase/program would be silently ignored)</span>'
+                :' <span style="color:var(--good)">&mdash; unlocked</span>');
+    $('r-fstat-out').textContent=f.text||'unavailable';
+  }catch(e){$('r-flock').innerHTML='';$('r-fstat-out').textContent='flash status unavailable: '+e.message}}
+$('r-fstat').onclick=go(async()=>{need();await fstat()});
+
+// direct flash controller test (Flash tab)
+$('f-test').onclick=go(async()=>{need();
+  const a=$('f-testaddr').value;
+  log('flash controller test at '+a+' (erase one page + program one word)...');
+  const r=await api('/api/flashtest',{addr:a});
+  $('f-testout').textContent=r.log.join('\n');
+  const t=r.log.join('\n');
+  if(t.includes('DID NOT STICK')||t.includes('still LOCKED')||t.includes('NOTHING erased'))log('flash test FAILED - see the output above','e');
+  else if(t.includes('programmed word OK'))log('flash test PASSED: erase and program both change the cells','o');
+  else log(r.message,'i')});
 
 probes().catch(()=>{});loadChips();refresh().catch(()=>{});
 </script></body></html>

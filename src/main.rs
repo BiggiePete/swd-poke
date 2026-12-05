@@ -1,4 +1,4 @@
-//! swdpoke - small, no-frills Cortex-M probe tool (ST-Link + CMSIS-DAP via probe-rs)
+﻿//! swdpoke - small, no-frills Cortex-M probe tool (ST-Link + CMSIS-DAP via probe-rs)
 //!
 //! Main workflow:  dump -> edit the .bin -> sync (writes ONLY the bytes that differ)
 
@@ -185,6 +185,13 @@ enum Cmd {
     Scb,
     /// Read and decode the flash controller status registers (TM32 flash @ 0x4001D000)
     FlashStat,
+    /// Drive the flash controller directly: unlock, erase ONE page, read it
+    /// back, program one word, read it back. Uses a scratch page - default
+    /// 0x0800C000. Do NOT point it at data you care about.
+    FlashTest {
+        #[arg(value_parser = parse_num, default_value = "0x0800C000")]
+        addr: u64,
+    },
     /// Start the graphical interface (a local web page opened in your browser)
     Gui {
         #[arg(long, default_value_t = 7878)]
@@ -748,6 +755,10 @@ pub(crate) struct WriteStats {
     /// The cursor points AT the failing page, because a page only reports
     /// success after it is done.
     pub failed_at: Option<String>,
+    /// Address of the failing sector/page, and of the last one that reported
+    /// success (for readback after a failure).
+    pub failed_addr: u64,
+    pub prev_addr: u64,
 }
 
 impl WriteStats {
@@ -823,6 +834,12 @@ pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats
             ProgressEvent::FailedErasing => {
                 let addr = s.sectors.get(s.erase_idx).map(|x| x.0).unwrap_or(0);
                 s.failed_at = Some(format!("erase failed on sector {addr:#x}"));
+                s.failed_addr = addr;
+                s.prev_addr = s
+                    .sectors
+                    .get(s.erase_idx.checked_sub(1).unwrap_or(0))
+                    .map(|x| x.0)
+                    .unwrap_or(0);
                 eprintln!(
                     "  erase: FAILED after {} bytes (failing sector {addr:#010x})",
                     s.erased
@@ -850,6 +867,12 @@ pub(crate) fn write_progress(total: u64) -> (FlashProgress, Arc<Mutex<WriteStats
             ProgressEvent::FailedProgramming => {
                 let addr = s.pages.get(s.program_idx).map(|x| x.0).unwrap_or(0);
                 s.failed_at = Some(format!("program failed on page {addr:#x}"));
+                s.failed_addr = addr;
+                s.prev_addr = s
+                    .pages
+                    .get(s.program_idx.checked_sub(1).unwrap_or(0))
+                    .map(|x| x.0)
+                    .unwrap_or(0);
                 eprintln!(
                     "  program: FAILED on page {addr:#010x} after {}/{} bytes",
                     s.programmed, s.total
@@ -876,12 +899,16 @@ pub(crate) fn write_stats_text(stats: &Arc<Mutex<WriteStats>>) -> String {
 }
 
 /// Read the TM32's flash controller registers and decode them, so a failed
-/// erase/program says WHY. Register map and bit meanings follow the vendor
-/// firmware's own flash driver (flash 0x08001000..0x08001160 of
-/// dump_08000000_10000.bin):
-///   SR  0x4001D00C: bit0 busy, bit2/bit4 error flags, bit5 op-done (write-1-to-clear)
-///   CR  0x4001D010: bit4 program, bit5 erase-mode, bit6 start, bit7 lock, bit28 init flag
-///   AR  0x4001D014: last address written by the algorithm
+/// erase/program says WHY. Register map verified against the vendor firmware's
+/// own flash driver (flash 0x08000FE0..0x08001130 of dump_08000000_10000.bin):
+///   KEYR      0x4001D004: main-flash unlock (keys 0x45670123 / 0xCDEF89AB)
+///   OPTKEYR   0x4001D008: option-byte unlock
+///   SR (0x4001D00C): bit0 busy (vendor state 1), bit2/bit4 failure states
+///                    (vendor waits for both to be clear), bit5 op-done (write-1-to-clear)
+///   CR (0x4001D010): bit4 PG = program enable, bit5 PER = page-erase mode,
+///                    bit6 STRT = start, bit7 LOCK (1 = locked: erase/program
+///                    are silently ignored!), bit1 cleared by the vendor after erase
+///   AR (0x4001D014): address for page erase
 pub(crate) fn flash_status_report(session: &mut Session) -> String {
     let mut core = match session.core(0) {
         Ok(c) => c,
@@ -895,16 +922,16 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
 
     let mut flags: Vec<String> = Vec::new();
     if sr & 0x01 != 0 {
-        flags.push("BUSY(bit0)".into());
+        flags.push("BUSY (bit0)".into());
     }
     if sr & 0x04 != 0 {
-        flags.push("PGERR-type error (bit2: e.g. programming a word that is not erased)".into());
+        flags.push("failure state (bit2 - vendor waits for this to be clear)".into());
     }
     if sr & 0x10 != 0 {
-        flags.push("WRPERR-type error (bit4: e.g. write-protected target)".into());
+        flags.push("failure state (bit4 - vendor waits for this to be clear)".into());
     }
     if sr & 0x20 != 0 {
-        flags.push("EOP/done (bit5, pending ack)".into());
+        flags.push("EOP/done (bit5, pending write-1-to-clear)".into());
     }
     if flags.is_empty() {
         flags.push("clean".into());
@@ -912,6 +939,9 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
     let mut out = format!("flash status: SR(0x4001d00c)={sr:#010x} = {}", flags.join(", "));
 
     let mut cflags: Vec<String> = Vec::new();
+    if cr & 0x01 != 0 {
+        cflags.push("PG(program)".into());
+    }
     if cr & 0x02 != 0 {
         cflags.push("bit1".into());
     }
@@ -919,7 +949,7 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
         cflags.push("PG(program)".into());
     }
     if cr & 0x20 != 0 {
-        cflags.push("erase-mode".into());
+        cflags.push("PER(erase-mode)".into());
     }
     if cr & 0x40 != 0 {
         cflags.push("STRT(start)".into());
@@ -941,10 +971,137 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
     if let Some(v) = ar {
         out.push_str(&format!("; AR(0x4001d014)={v:#010x}"));
     }
+    if cr & 0x80 != 0 {
+        out.push_str("  >>> FLASH IS LOCKED: erase/program are silently ignored (no busy, no error flag). The algorithm must unlock via KEYR 0x4001D004.");
+    }
     if sr & 0x14 != 0 {
-        out.push_str("  >>> the flash controller reports an ERROR flag: the last operation failed.");
+        out.push_str("  >>> the flash controller reports an ERROR state: the last operation failed.");
     }
     out
+}
+
+/// Drive the flash controller directly over SWD - no probe-rs flash loader in
+/// between. Unlock (both key registers), erase ONE page, read it back to see
+/// whether the cells really erased, program one word, read it back. Use a
+/// scratch page (default 0x0800C000, inside the region sync was rewriting).
+/// Returns the log lines; the CLI prints them, the GUI shows them on the page.
+pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>> {
+    const KEYR: u64 = 0x4001_D004;
+    const OPTKEYR: u64 = 0x4001_D008;
+    const SR: u64 = 0x4001_D00C;
+    const CR: u64 = 0x4001_D010;
+    const AR: u64 = 0x4001_D014;
+    let mut core = session.core(0)?;
+    core.halt(Duration::from_millis(500)).ok();
+    let mut out: Vec<String> = Vec::new();
+
+    let status_line = |label: &str, sr: u32, cr: u32| -> String {
+        format!(
+            "  {label:<26} SR={sr:08x} CR={cr:08x}{}",
+            if cr & 0x80 != 0 { " (LOCKED)" } else { "" }
+        )
+    };
+    fn push_hex_lines(out: &mut Vec<String>, a: u64, d: &[u8]) {
+        for (i, row) in d.chunks(16).enumerate() {
+            let h: String = row.iter().map(|b| format!("{b:02x} ")).collect();
+            let asc: String = row
+                .iter()
+                .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                .collect();
+            out.push(format!("{:08x}  {:<48} {}", a + (i * 16) as u64, h, asc));
+        }
+    }
+
+    out.push(format!("flash test at {addr:#010x} (direct SWD, no flash loader)"));
+    let (sr0, cr0) = (core.read_word_32(SR)?, core.read_word_32(CR)?);
+    out.push(status_line("before", sr0, cr0));
+
+    // 1. unlock: both key registers, so whichever path this die wants is covered
+    for (reg, name) in [(KEYR, "KEYR"), (OPTKEYR, "OPTKEYR")] {
+        core.write_word_32(reg, 0x4567_0123)?;
+        core.write_word_32(reg, 0xCDEF_89AB)?;
+        out.push(format!("  unlock keys written to {name} ({reg:#010x})"));
+    }
+    let cr = core.read_word_32(CR)?;
+    out.push(format!(
+        "  after unlock              CR={cr:08x}{}",
+        if cr & 0x80 != 0 {
+            "  >>> still LOCKED - the keys were not accepted"
+        } else {
+            " (lock cleared)"
+        }
+    ));
+
+    // 2. erase one page: PER -> AR -> STRT, exactly like the algorithm/vendor
+    let cr = core.read_word_32(CR)?;
+    core.write_word_32(CR, cr | 0x20)?;
+    core.write_word_32(AR, addr as u32)?;
+    let cr = core.read_word_32(CR)?;
+    core.write_word_32(CR, cr | 0x40)?;
+    out.push("  erase started (PER, AR, STRT)".into());
+    let mut sr = 0;
+    for _ in 0..100_000 {
+        sr = core.read_word_32(SR)?;
+        if sr & 1 == 0 {
+            break;
+        }
+    }
+    let cr = core.read_word_32(CR)?;
+    out.push(status_line("after erase op", sr, cr));
+    if sr & 0x01 != 0 {
+        out.push("  >>> erase never finished: BUSY stuck set for the whole poll window".into());
+        return Ok(out);
+    }
+    core.write_word_32(SR, sr | 0x20)?; // clear EOP like the vendor does
+    let cr = core.read_word_32(CR)?;
+    core.write_word_32(CR, cr & !0x02)?;
+
+    // 3. read the page back: are the cells really 0xFF now?
+    let mut page = [0u8; 64];
+    core.read_8(addr, &mut page)?;
+    let ff_words = page.chunks(4).filter(|w| w.iter().all(|&b| b == 0xFF)).count();
+    out.push(format!(
+        "  readback of {addr:#010x}: {ff_words}/{} words erased (0xFF)",
+        page.len() / 4
+    ));
+    push_hex_lines(&mut out, addr, &page);
+    if ff_words == 0 {
+        out.push(
+            "  >>> NOTHING erased: the erase was silently ignored (locked?) or the address is wrong"
+                .into(),
+        );
+    }
+
+    // 4. program one word: PG -> store -> wait, like the algorithm/vendor
+    let word: u32 = 0x5AA5_5AA5;
+    let cr = core.read_word_32(CR)?;
+    core.write_word_32(CR, cr | 0x01)?;
+    core.write_word_32(addr, word)?;
+    out.push(format!(
+        "  program started (PG, word {word:08x} written to {addr:#010x})"
+    ));
+    for _ in 0..100_000 {
+        sr = core.read_word_32(SR)?;
+        if sr & 1 == 0 {
+            break;
+        }
+    }
+    let cr = core.read_word_32(CR)?;
+    out.push(status_line("after program op", sr, cr));
+    core.write_word_32(SR, sr | 0x20)?;
+    let cr = core.read_word_32(CR)?;
+    core.write_word_32(CR, cr & !0x01)?;
+
+    // 5. read back
+    let mut back = [0u8; 16];
+    core.read_8(addr, &mut back)?;
+    let got = u32::from_le_bytes([back[0], back[1], back[2], back[3]]);
+    out.push(format!(
+        "  readback: {got:08x} {}",
+        if got == word { "= programmed word OK" } else { ">>> DID NOT STICK" }
+    ));
+    push_hex_lines(&mut out, addr, &back);
+    Ok(out)
 }
 
 pub(crate) fn write_regions(
@@ -975,10 +1132,31 @@ pub(crate) fn write_regions(
     if let Err(e) = loader.commit(session, o) {
         let text = write_stats_text(&stats);
         let diag = flash_status_report(session);
+        // Read the failing page back so we can see the cell-level truth:
+        // erased (0xFF), unchanged (operation was silently ignored), or garbage.
+        let (fail_addr, prev_addr) = stats
+            .lock()
+            .map(|s| (s.failed_addr, s.prev_addr))
+            .unwrap_or((0, 0));
+        if fail_addr != 0 {
+            eprintln!("  readback of the failing page {fail_addr:#010x} (erased 0xFF? unchanged? garbage?):");
+            match read_mem(session, fail_addr, 64) {
+                Ok(d) => hexdump(fail_addr, &d),
+                Err(re) => eprintln!("  (readback failed: {re:#})"),
+            }
+            if prev_addr != 0 && prev_addr != fail_addr {
+                eprintln!("  readback of the page before it ({prev_addr:#010x}):");
+                match read_mem(session, prev_addr, 64) {
+                    Ok(d) => hexdump(prev_addr, &d),
+                    Err(re) => eprintln!("  (readback failed: {re:#})"),
+                }
+            }
+        }
         let msg = format!(
             "flash programming failed ({text}). {diag}   \
-             The already-erased sectors stay erased and the already-written pages stay written; \
-             running the same write/sync again resumes safely - pages already written are skipped."
+             Running the same write/sync again resumes safely - pages already written are skipped. \
+             If the readback above shows the flash UNCHANGED, the erase/program was silently ignored \
+             (flash locked or wrong algorithm) and the device content is intact."
         );
         return Err(anyhow::Error::from(e).context(msg));
     }
@@ -1063,6 +1241,12 @@ fn main() -> Result<()> {
         }
         Cmd::FlashStat => {
             println!("{}", flash_status_report(&mut session));
+            return Ok(());
+        }
+        Cmd::FlashTest { addr } => {
+            for line in flash_test(&mut session, *addr)? {
+                println!("{line}");
+            }
             return Ok(());
         }
         Cmd::Dump {

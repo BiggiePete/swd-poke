@@ -1,9 +1,14 @@
 # Hitenx TM32F01765P6 / TM32F01763P6 - native flash algorithm
 # Flash controller: 0x4001D000 (NOT the STM32 0x40022000 block).
-# Sequence recovered from the vendor firmware dump:
-#   unlock KEYR +0x08, status CR +0x0C, control SR +0x10, address AR +0x14.
-# Erase is 1 KB pages; program is 32-bit words.  Test on the erased last
-# page (0x0800FC00) before touching the image.
+# F1-style map, verified against the vendor firmware dump:
+#   KEYR +0x04 (main unlock), OPTKEYR +0x08, SR +0x0C (bit0 busy, bit2/bit4
+#   error states, bit5 EOP w1c), CR +0x10 (bit4 PG, bit5 PER, bit6 STRT,
+#   bit7 LOCK), AR +0x14. Erase = 1 KB pages; program = 32-bit words.
+# FIX: Init now unlocks through KEYR +0x04. The previous version unlocked
+# through OPTKEYR +0x08, which leaves main flash LOCKED - erase/program are
+# then silently ignored (no BSY, no error flag), which is why erased/programmed
+# bytes were reported but the flash never changed. Verify with
+# lashtest 0x0800C000 before touching the image.
 name: TM32F01765P6_VENDOR
 generated_from_pack: false
 pack_file_release: "recovered from dump_08000000_10000.bin"
@@ -38,7 +43,7 @@ flash_algorithms:
 - name: f017
   description: TM32F017 64kB Flash
   default: true
-  instructions: ELVytghLCUoaYAlKGmC/80+PCEoISRNoC0ATYL/zT48A8Iz4EL3ARgjQAUAjAWdFq4nvzRDQAUD////vAiEEShNoi0MTYL/zT48AIHBHwEYQ0AFAcLUGAADwcPgAKAHQASBwvSAlDUwjaCtDI2AMSx5gQCMiaBNDI2C/80+PAPBd+AAo7NEHSxpoFUMCIh1gI2iTQyNgv/NPj+LnENABQBTQAUAM0AFAAyPwtQUABAAQJwMxmUOFsAsYA5ICkwKbnEIB0QAgCOADm1sbG1kBkwDwNPgAKALQASAFsPC9DE4zaDtDM2ABmyNgv/NPjwDwJfgAKPDRICEGShNoC0MTYDNou0MzYL/zT48ENNfnwEYQ0AFADNABQBC1gCQkBSAA//eY/wAoBdGAI9sA5BgCS5xC9NEQvcBGAAABCLAjFSIQtQZMGwMhaAgAEEARQgTQwEYBOwAr9tEBIBC9DNABQA==
+  instructions: ELVytghLCUoaYAlKGmC/80+PCEoISRNoC0ATYL/zT48A8Iz4EL3ARgTQAUAjAWdFq4nvzRDQAUD////vAiEEShNoi0MTYL/zT48AIHBHwEYQ0AFAcLUGAADwcPgAKAHQASBwvSAlDUwjaCtDI2AMSx5gQCMiaBNDI2C/80+PAPBd+AAo7NEHSxpoFUMCIh1gI2iTQyNgv/NPj+LnENABQBTQAUAM0AFAAyPwtQUABAAQJwMxmUOFsAsYA5ICkwKbnEIB0QAgCOADm1sbG1kBkwDwNPgAKALQASAFsPC9DE4zaDtDM2ABmyNgv/NPjwDwJfgAKPDRICEGShNoC0MTYDNou0MzYL/zT48ENNfnwEYQ0AFADNABQBC1gCQkBSAA//eY/wAoBdGAI9sA5BgCS5xC9NEQvcBGAAABCLAjFSIQtQZMGwMhaAgAEEARQgTQwEYBOwAr9tEBIBC9DNABQA==
   pc_init: 0x1
   pc_uninit: 0x3d
   pc_program_page: 0xa9

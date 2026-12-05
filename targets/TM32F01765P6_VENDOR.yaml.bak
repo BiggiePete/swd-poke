@@ -1,0 +1,60 @@
+# Hitenx TM32F01765P6 / TM32F01763P6 - native flash algorithm
+# Flash controller: 0x4001D000 (NOT the STM32 0x40022000 block).
+# Sequence recovered from the vendor firmware dump:
+#   unlock KEYR +0x08, status CR +0x0C, control SR +0x10, address AR +0x14.
+# Erase is 1 KB pages; program is 32-bit words.  Test on the erased last
+# page (0x0800FC00) before touching the image.
+name: TM32F01765P6_VENDOR
+generated_from_pack: false
+pack_file_release: "recovered from dump_08000000_10000.bin"
+variants:
+- name: TM32F01765P6_VENDOR
+  cores:
+  - name: main
+    type: armv6m
+    core_access_options: !Arm
+      ap: 0
+      psel: 0
+  memory_map:
+  - !Ram
+    name: IRAM1
+    range:
+      start: 0x20000000
+      end: 0x20002800
+    cores:
+    - main
+  - !Nvm
+    name: IROM1
+    range:
+      start: 0x8000000
+      end: 0x8010000
+    is_boot_memory: true
+    cores:
+    - main
+  flash_algorithms:
+  - f017
+
+flash_algorithms:
+- name: f017
+  description: TM32F017 64kB Flash
+  default: true
+  instructions: ELVytghLCUoaYAlKGmC/80+PCEoISRNoC0ATYL/zT48A8Iz4EL3ARgjQAUAjAWdFq4nvzRDQAUD////vAiEEShNoi0MTYL/zT48AIHBHwEYQ0AFAcLUGAADwcPgAKAHQASBwvSAlDUwjaCtDI2AMSx5gQCMiaBNDI2C/80+PAPBd+AAo7NEHSxpoFUMCIh1gI2iTQyNgv/NPj+LnENABQBTQAUAM0AFAAyPwtQUABAAQJwMxmUOFsAsYA5ICkwKbnEIB0QAgCOADm1sbG1kBkwDwNPgAKALQASAFsPC9DE4zaDtDM2ABmyNgv/NPjwDwJfgAKPDRICEGShNoC0MTYDNou0MzYL/zT48ENNfnwEYQ0AFADNABQBC1gCQkBSAA//eY/wAoBdGAI9sA5BgCS5xC9NEQvcBGAAABCLAjFSIQtQZMGwMhaAgAEEARQgTQwEYBOwAr9tEBIBC9DNABQA==
+  pc_init: 0x1
+  pc_uninit: 0x3d
+  pc_program_page: 0xa9
+  pc_erase_sector: 0x55
+  pc_erase_all: 0x119
+  data_section_offset: 0x160
+  flash_properties:
+    address_range:
+      start: 0x8000000
+      end: 0x8010000
+    page_size: 0x400
+    erased_byte_value: 0xff
+    program_page_timeout: 400
+    erase_sector_timeout: 400
+    sectors:
+    - size: 0x400
+      address: 0x0
+  cores:
+  - main

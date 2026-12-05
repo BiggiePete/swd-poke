@@ -457,6 +457,33 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 Err(_) => json!({ "name": n, "addr": format!("{a:08x}"), "value": "n/a" }) }).collect();
             Ok(Reply::Json(json!(v)))
         }
+        "/api/flashstat" => {
+            // TM32 flash controller: KEYR 0x4001D004, OPTKEYR 0x4001D008,
+            // SR 0x4001D00C, CR 0x4001D010 (bit7 = LOCK), AR 0x4001D014.
+            let text = crate::flash_status_report(s);
+            let mut c = s.core(0)?;
+            let sr = c.read_word_32(0x4001_D00C).ok();
+            let cr = c.read_word_32(0x4001_D010).ok();
+            let ar = c.read_word_32(0x4001_D014).ok();
+            Ok(Reply::Json(json!({
+                "text": text,
+                "sr": sr.map(|v| format!("{v:08x}")),
+                "cr": cr.map(|v| format!("{v:08x}")),
+                "ar": ar.map(|v| format!("{v:08x}")),
+                "locked": cr.map(|v| v & 0x80 != 0),
+            })))
+        }
+        "/api/flashtest" => {
+            let addr = q
+                .get("addr")
+                .map(|v| parse_num(v).unwrap_or(0x0800_C000))
+                .unwrap_or(0x0800_C000);
+            let lines = crate::flash_test(s, addr)?;
+            Ok(Reply::Json(json!({
+                "log": lines,
+                "message": format!("flash test finished at {addr:#x} - see the log below the button"),
+            })))
+        }
         "/api/word" => {
             let v = s.core(0)?.read_word_32(num("addr")?)?;
             Ok(Reply::Json(json!({ "value": format!("{v:08x}") })))
