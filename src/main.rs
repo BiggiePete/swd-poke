@@ -1292,6 +1292,7 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
     }
 
     fl_unlock(&mut core)?;
+    let t0 = std::time::Instant::now();
     let mut done = 0usize;
     let n_pages = pages.len();
     for (ps, pd) in pages {
@@ -1304,29 +1305,45 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
         }
         fl_erase_page(&mut core, ps, page)
             .with_context(|| format!("erasing page {ps:#010x}"))?;
-        fl_program_page(&mut core, ps, &pd)
-            .with_context(|| format!("programming page {ps:#010x}"))?;
-        core.read_8(ps, &mut dev).with_context(|| format!("verifying page {ps:#x}"))?;
-        if dev != pd {
-            let bad: Vec<usize> = (0..dev.len())
-                .filter(|&i| dev[i] != pd[i])
-                .take(4)
-                .collect();
-            eprintln!("  readback mismatch at page {ps:#010x}:");
-            hexdump(ps, &dev[..64.min(dev.len())]);
-            bail!(
-                "page {ps:#010x} did not take the programmed data (first mismatches at byte {} of the page; \
-                 flash may be re-locking or the link dropped mid-page)",
-                bad.first().map(|i| format!("{i:#x}")).unwrap_or_default()
+        let mut block = true;
+        loop {
+            fl_program_page(&mut core, ps, &pd, block)
+                .with_context(|| format!("programming page {ps:#010x}"))?;
+            core.read_8(ps, &mut dev).with_context(|| format!("verifying page {ps:#x}"))?;
+            if dev == pd {
+                break;
+            }
+            if !block {
+                let bad: Vec<usize> = (0..dev.len())
+                    .filter(|&i| dev[i] != pd[i])
+                    .take(4)
+                    .collect();
+                eprintln!("  readback mismatch at page {ps:#010x}:");
+                hexdump(ps, &dev[..64.min(dev.len())]);
+                bail!(
+                    "page {ps:#010x} did not take the programmed data (first mismatches at byte {} of the page; \
+                     flash may be re-locking or the link dropped mid-page)",
+                    bad.first().map(|i| format!("{i:#x}")).unwrap_or_default()
+                );
+            }
+            // block write didn't take cleanly: re-erase and retry word-by-word
+            eprintln!(
+                "  direct: page {ps:#010x}: block program mismatch, re-erasing and retrying word-by-word"
             );
+            block = false;
+            fl_erase_page(&mut core, ps, page)
+                .with_context(|| format!("re-erasing page {ps:#010x}"))?;
         }
         done += 1;
         eprintln!(
-            "  direct: page {ps:#010x} erased, programmed, verified ({done}/{n_pages}, {} bytes)",
-            (done as u64 * page / 1024)
+            "  direct: page {ps:#010x} erased, programmed, verified ({done}/{n_pages}, t={:.1} s)",
+            t0.elapsed().as_secs_f32()
         );
     }
-    eprintln!("write (direct): done, all pages verified");
+    eprintln!(
+        "write (direct): done, all pages verified in {:.1} s",
+        t0.elapsed().as_secs_f32()
+    );
     Ok(())
 }
 
@@ -1442,24 +1459,40 @@ fn fl_erase_page(core: &mut probe_rs::Core, addr: u64, size: u64) -> Result<()> 
     Ok(())
 }
 
-fn fl_program_page(core: &mut probe_rs::Core, addr: u64, data: &[u8]) -> Result<()> {
+fn fl_program_page(
+    core: &mut probe_rs::Core,
+    addr: u64,
+    data: &[u8],
+    block_mode: bool,
+) -> Result<()> {
     fl_ack_flags(core)?;
     fl_unlock(core)?;
     let cr = core.read_word_32(0x4001_D010)?;
     core.write_word_32(0x4001_D010, (cr & !0x23) | 0x01)?; // PG, clear PER/OPTER
-    for (i, w) in data.chunks(4).enumerate() {
-        let mut b = [0xFF; 4];
-        b[..w.len()].copy_from_slice(w);
-        core.write_word_32(addr + (i * 4) as u64, u32::from_le_bytes(b))?;
-        let sr = fl_wait_ready(core, "word program")?;
-        if sr & 0x14 != 0 {
-            bail!(
-                "flash failure state SR={sr:08x} (bit2/bit4) at {:#x}: program rejected",
-                addr + (i * 4) as u64
-            );
+    if block_mode {
+        // One AHB block write for the whole page: the controller
+        // back-pressures while each word programs. ~2 transactions per page
+        // instead of ~512 - this is what makes the write fit in the ~13 s
+        // supervisor window.
+        core.write_8(addr, data)?;
+    } else {
+        for (i, w) in data.chunks(4).enumerate() {
+            let mut b = [0xFF; 4];
+            b[..w.len()].copy_from_slice(w);
+            core.write_word_32(addr + (i * 4) as u64, u32::from_le_bytes(b))?;
+            let sr = fl_wait_ready(core, "word program")?;
+            if sr & 0x14 != 0 {
+                bail!(
+                    "flash failure state SR={sr:08x} (bit2/bit4) at {:#x}: program rejected",
+                    addr + (i * 4) as u64
+                );
+            }
         }
     }
-    let sr = core.read_word_32(0x4001_D00C)?;
+    let sr = fl_wait_ready(core, "page program")?;
+    if sr & 0x14 != 0 {
+        bail!("flash failure state SR={sr:08x} (bit2/bit4): program rejected");
+    }
     if sr & 0x20 != 0 {
         core.write_word_32(0x4001_D00C, sr)?;              // ack EOP once per page
     }

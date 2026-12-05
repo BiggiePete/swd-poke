@@ -27,6 +27,8 @@ const T: Duration = Duration::from_millis(500);
 struct State {
     session: Option<Session>,
     chip: String,
+    /// When the current session was connected, for the session-lifetime log.
+    connected_at: Option<std::time::Instant>,
 }
 enum Reply {
     Json(Value),
@@ -120,6 +122,7 @@ pub fn run(port: u16, no_browser: bool, default_chip: &str) -> Result<()> {
     let mut st = State {
         session: None,
         chip: default_chip.to_string(),
+        connected_at: None,
     };
 
     for mut req in server.incoming_requests() {
@@ -259,16 +262,23 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
             ) {
                 Ok((mut s, n, halted)) => {
                     // The firmware deep-sleeps ~13 s after losing interest and
-                    // SWD dies with it; a halted core cannot sleep, and a
-                    // defused watchdog cannot fire. Do both right away.
+                    // SWD dies with it; a halted core cannot sleep. Verify the
+                    // halt took, and say so loudly if it did not.
                     if !halted {
                         let _ = s.core(0).and_then(|mut c| c.halt(T));
                     }
+                    let really = crate::ensure_halted(&mut s);
+                    eprintln!(
+                        "connect: session #{:?} halted={} (DHCSR-verified={really})",
+                        std::process::id(),
+                        really
+                    );
                     crate::defuse_watchdog(&mut s);
                     st.session = Some(s);
                     st.chip = chip;
+                    st.connected_at = Some(std::time::Instant::now());
                     return Ok(Reply::Json(
-                        json!({ "ok": true, "attempts": n, "halted": true }),
+                        json!({ "ok": true, "attempts": n, "halted": really }),
                     ));
                 }
                 // a failed multi-try chunk is not an error: the page keeps trying until its total is used up
@@ -288,14 +298,27 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
             let Some(s) = st.session.as_mut() else {
                 return Ok(Reply::Json(json!({ "connected": false })));
             };
-            let mut c = s.core(0)?;
-            let status = c
-                .status()
-                .map(status_str)
-                .unwrap_or_else(|e| format!("error: {e}"));
-            return Ok(Reply::Json(
-                json!({ "connected": true, "chip": st.chip, "state": status }),
-            ));
+            let age = st
+                .connected_at
+                .map(|t| format!("{} s", t.elapsed().as_secs()))
+                .unwrap_or_else(|| "?".into());
+            let out = (|| -> Result<String> {
+                let mut c = s.core(0)?;
+                let status = c.status()?;
+                Ok(status_str(status))
+            })();
+            match out {
+                Ok(state) => {
+                    eprintln!("  status at t={age}: {state}");
+                    return Ok(Reply::Json(
+                        json!({ "connected": true, "chip": st.chip, "state": state }),
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("  status at t={age}: FAILED ({e:#})");
+                    return Err(e).context("status poll failed");
+                }
+            }
         }
         _ => {}
     }
