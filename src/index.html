@@ -295,7 +295,29 @@ function regions(r){$('f-regions').innerHTML=(r||[]).map(x=>'0x'+hex8(x.start)+'
 async function withFile(path,extra,okc='o'){need();const f=file();const r=await api(path,{name:f.name,...opts(),...extra},await f.arrayBuffer());
   if(r.regions)regions(r.regions);log(r.message,r.match===false?'e':okc);return r}
 $('f-sprev').onclick=go(()=>withFile('/api/sync',{dry_run:1},'i'));
-$('f-sync').onclick=go(()=>withFile('/api/sync',{}));
+$('f-sync').onclick=go(async()=>{
+  // auto-resume: on a mid-write link drop, reconnect and re-run; the diff is
+  // recomputed each pass and already-written pages are skipped, so repeated
+  // ~13 s windows add up to a full write.
+  const tries=8;
+  for(let i=0;i<tries;i++){
+    try{
+      if(!connected){
+        log('sync: reconnecting (attempt '+(i+1)+'/'+tries+')...','i');
+        $('pill').textContent='reconnecting...';
+        await api('/api/connect',{probe:$('probe').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0,tries:40,halt:1});
+        info=null;setConn(true);log('reconnected - core halted','o');
+      }
+      return await withFile('/api/sync',{});
+    }catch(e){
+      const retryable=/Jtag|Swd|probe lost|link/i.test(e.message||'');
+      if(i<tries-1&&retryable){log('sync: link dropped mid-write - will reconnect and resume ('+(i+1)+'/'+tries+')','i');
+        if(connected){try{await api('/api/disconnect');setConn(false)}catch(_){}}
+        continue;}
+      throw e;
+    }
+  }
+});
 $('f-patch').onclick=go(()=>withFile('/api/patch',{}));
 $('f-prog').onclick=go(()=>withFile('/api/flash',{chip_erase:$('f-ce').checked?1:0}));
 $('f-ver').onclick=go(()=>withFile('/api/verify',{}));

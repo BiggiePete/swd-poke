@@ -248,7 +248,9 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 .clamp(1, 1000);
             match open_session_retry(
                 &chip,
-                num("probe")? as usize,
+                q.get("probe")
+                    .and_then(|p| parse_num(p).ok())
+                    .unwrap_or(0) as usize,
                 flag("under_reset"),
                 tries,
                 0,

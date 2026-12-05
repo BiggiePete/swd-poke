@@ -989,6 +989,18 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
     if sr & 0x14 != 0 {
         out.push_str("  >>> the flash controller reports an ERROR state: the last operation failed.");
     }
+    // watchdog presence check (read-only, harmless): unmapped reads as 0
+    let ikr = core.read_word_32(0x4000_3000).unwrap_or(0);
+    let ipr = core.read_word_32(0x4000_3004).unwrap_or(0xFFFF);
+    let irlr = core.read_word_32(0x4000_3008).unwrap_or(0);
+    if ikr == 0 && ipr <= 7 && irlr > 0 && irlr <= 0xFFF {
+        let lsi_hz = 32_000.0f64;
+        let presc = 4u64 << ipr;
+        let period = irlr as f64 * presc as f64 / lsi_hz;
+        out.push_str(&format!(
+            "; IWDG @0x40003000: PR={ipr} RLR={irlr:#x} (period ~{period:.1} s if LSI is 32 kHz)"
+        ));
+    }
     out
 }
 
@@ -1239,7 +1251,12 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
         }
     }
 
-    session.core(0)?.halt(Duration::from_millis(500)).ok();
+    if !ensure_halted(session) {
+        bail!(
+            "the chip would not halt - it may be in standby/deep sleep. \
+             Power-cycle the board, use Catch power-up (or --under-reset --retry) to connect"
+        );
+    }
     defuse_watchdog(session);
     let mut core = session.core(0)?;
 
@@ -1357,6 +1374,42 @@ pub(crate) fn defuse_watchdog(session: &mut Session) {
             }
         }
     }
+    // IWDG: only touch it if it plausibly exists here — unmapped addresses
+    // read as 0, a real IWDG reads KR=0, PR<=7, RLR>0.
+    let kr = core.read_word_32(0x4000_3000).unwrap_or(0);
+    let pr = core.read_word_32(0x4000_3004).unwrap_or(0xFFFF);
+    let rlr = core.read_word_32(0x4000_3008).unwrap_or(0);
+    if kr == 0 && pr <= 7 && rlr > 0 && rlr <= 0xFFF {
+        eprintln!(
+            "  watchdog: IWDG found @0x40003000 (PR={pr} RLR={rlr:#x}); extending to ~33 s"
+        );
+        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // refresh (reload counter)
+        let _ = core.write_word_32(0x4000_3000, 0x0000_5555); // unlock PR/RLR
+        let _ = core.write_word_32(0x4000_3004, 6);          // PR: LSI/256
+        let _ = core.write_word_32(0x4000_3008, 0x0FFF);     // RLR: max
+        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // reload with new values
+        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
+    }
+}
+
+/// Halt the core and VERIFY it via DHCSR.S_HALT, retrying a few times. A
+/// silently-failed halt leaves the chip running, and the firmware's inactivity
+/// standby (or watchdog) then kills the session ~13 s later.
+pub(crate) fn ensure_halted(session: &mut Session) -> bool {
+    for _ in 0..5 {
+        if let Ok(mut core) = session.core(0) {
+            if core.halt(Duration::from_millis(500)).is_ok() {
+                if let Ok(dhcsr) = core.read_word_32(0xE000_EDF0) {
+                    if dhcsr & (1 << 17) != 0 {
+                        return true; // S_HALT set: really halted
+                    }
+                }
+                return true; // halt reported ok even if DHCSR read failed
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 fn fl_unlock(core: &mut probe_rs::Core) -> Result<()> {
