@@ -967,7 +967,10 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
     if flags.is_empty() {
         flags.push("clean".into());
     }
-    let mut out = format!("flash status: SR(0x4001d00c)={sr:#010x} = {}", flags.join(", "));
+    let mut out = format!(
+        "flash status: SR(0x4001d00c)={sr:#010x} = {}",
+        flags.join(", ")
+    );
 
     let mut cflags: Vec<String> = Vec::new();
     if cr & 0x01 != 0 {
@@ -1006,7 +1009,9 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
         out.push_str("  >>> FLASH IS LOCKED: erase/program are silently ignored (no busy, no error flag). The algorithm must unlock via KEYR 0x4001D004.");
     }
     if sr & 0x14 != 0 {
-        out.push_str("  >>> the flash controller reports an ERROR state: the last operation failed.");
+        out.push_str(
+            "  >>> the flash controller reports an ERROR state: the last operation failed.",
+        );
     }
     out
 }
@@ -1038,13 +1043,21 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
             let h: String = row.iter().map(|b| format!("{b:02x} ")).collect();
             let asc: String = row
                 .iter()
-                .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+                .map(|&b| {
+                    if (0x20..0x7f).contains(&b) {
+                        b as char
+                    } else {
+                        '.'
+                    }
+                })
                 .collect();
             out.push(format!("{:08x}  {:<48} {}", a + (i * 16) as u64, h, asc));
         }
     }
 
-    out.push(format!("flash test at {addr:#010x} (direct SWD, no flash loader)"));
+    out.push(format!(
+        "flash test at {addr:#010x} (direct SWD, no flash loader)"
+    ));
     let (sr0, cr0) = (core.read_word_32(SR)?, core.read_word_32(CR)?);
     out.push(status_line("before", sr0, cr0));
 
@@ -1084,7 +1097,11 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
             }
         }
         let cr = core.read_word_32(CR)?;
-        out.push(status_line(&format!("after erase op (bit {per:#04x})"), sr, cr));
+        out.push(status_line(
+            &format!("after erase op (bit {per:#04x})"),
+            sr,
+            cr,
+        ));
         core.write_word_32(SR, sr | 0x20)?; // ack EOP
         let cr = core.read_word_32(CR)?;
         core.write_word_32(CR, cr & !per)?;
@@ -1094,7 +1111,10 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         }
         let mut page = [0u8; 64];
         core.read_8(addr, &mut page)?;
-        let ff = page.chunks(4).filter(|w| w.iter().all(|&b| b == 0xFF)).count();
+        let ff = page
+            .chunks(4)
+            .filter(|w| w.iter().all(|&b| b == 0xFF))
+            .count();
         out.push(format!(
             "  readback: {ff}/{} words erased (0xFF)",
             page.len() / 4
@@ -1175,7 +1195,11 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
             }
         }
         let cr = core.read_word_32(CR)?;
-        out.push(status_line(&format!("after program op (bit {pg:#04x})"), sr, cr));
+        out.push(status_line(
+            &format!("after program op (bit {pg:#04x})"),
+            sr,
+            cr,
+        ));
         core.write_word_32(SR, sr | 0x20)?;
         let cr = core.read_word_32(CR)?;
         core.write_word_32(CR, cr & !pg)?;
@@ -1283,9 +1307,7 @@ pub(crate) fn write_regions_direct(
             let ps = addr - addr % page;
             let in_page = (addr - ps) as usize;
             let chunk = (d.len() - off).min(page as usize - in_page);
-            let pd = pages
-                .entry(ps)
-                .or_insert_with(|| vec![0xFF; page as usize]);
+            let pd = pages.entry(ps).or_insert_with(|| vec![0xFF; page as usize]);
             let cm = covered
                 .entry(ps)
                 .or_insert_with(|| vec![false; page as usize]);
@@ -1301,9 +1323,8 @@ pub(crate) fn write_regions_direct(
         if cm.iter().all(|c| *c) {
             continue;
         }
-        core.read_8(ps, &mut dev).with_context(|| {
-            format!("preserving untouched bytes of page {ps:#x}: read failed")
-        })?;
+        core.read_8(ps, &mut dev)
+            .with_context(|| format!("preserving untouched bytes of page {ps:#x}: read failed"))?;
         let kept = cm.iter().filter(|c| !*c).count();
         for i in 0..page as usize {
             if !cm[i] {
@@ -1321,19 +1342,20 @@ pub(crate) fn write_regions_direct(
     let n_pages = pages.len();
     for (ps, pd) in pages {
         // Resume friendliness: a page that already matches is left alone.
-        core.read_8(ps, &mut dev).with_context(|| format!("read page {ps:#x}"))?;
+        core.read_8(ps, &mut dev)
+            .with_context(|| format!("read page {ps:#x}"))?;
         if dev == pd {
             eprintln!("  direct: page {ps:#010x} already matches, skipped ({done}/{n_pages})");
             done += 1;
             continue;
         }
-        fl_erase_page(&mut core, ps, page)
-            .with_context(|| format!("erasing page {ps:#010x}"))?;
+        fl_erase_page(&mut core, ps, page).with_context(|| format!("erasing page {ps:#010x}"))?;
         let mut block = block_program;
         loop {
             fl_program_page(&mut core, ps, &pd, block)
                 .with_context(|| format!("programming page {ps:#010x}"))?;
-            core.read_8(ps, &mut dev).with_context(|| format!("verifying page {ps:#x}"))?;
+            core.read_8(ps, &mut dev)
+                .with_context(|| format!("verifying page {ps:#x}"))?;
             if dev == pd {
                 break;
             }
@@ -1449,13 +1471,13 @@ fn fl_erase_page(core: &mut probe_rs::Core, addr: u64, size: u64) -> Result<()> 
             fl_unlock(core)?;
             let cr = core.read_word_32(0x4001_D010)?;
             core.write_word_32(0x4001_D010, (cr & !0x23) | 0x02)?; // PER, clear PG/OPTER
-            core.write_word_32(0x4001_D014, a as u32)?;           // AR = step address
+            core.write_word_32(0x4001_D014, a as u32)?; // AR = step address
             let cr = core.read_word_32(0x4001_D010)?;
-            core.write_word_32(0x4001_D010, cr | 0x40)?;          // STRT
+            core.write_word_32(0x4001_D010, cr | 0x40)?; // STRT
             let sr = fl_wait_ready(core, "page erase")?;
             last_sr = sr;
             if sr & 0x20 != 0 {
-                core.write_word_32(0x4001_D00C, sr)?;             // ack EOP (w1c)
+                core.write_word_32(0x4001_D00C, sr)?; // ack EOP (w1c)
             }
 
             // judge by the cells: this step must read back all 0xFF
@@ -1518,23 +1540,16 @@ fn fl_program_page(
         bail!("flash failure state SR={sr:08x} (bit2/bit4): program rejected");
     }
     if sr & 0x20 != 0 {
-        core.write_word_32(0x4001_D00C, sr)?;              // ack EOP once per page
+        core.write_word_32(0x4001_D00C, sr)?; // ack EOP once per page
     }
     let cr = core.read_word_32(0x4001_D010)?;
-    core.write_word_32(0x4001_D010, cr & !0x01)?;          // CR &= ~PG
+    core.write_word_32(0x4001_D010, cr & !0x01)?; // CR &= ~PG
     Ok(())
 }
 
-fn write_regions_loader(
-    session: &mut Session,
-    regions: &[(u64, &[u8])],
-    run: bool,
-) -> Result<()> {
+fn write_regions_loader(session: &mut Session, regions: &[(u64, &[u8])], run: bool) -> Result<()> {
     let total: u64 = regions.iter().map(|(_, d)| d.len() as u64).sum();
-    eprintln!(
-        "write: {total} bytes in {} region(s)",
-        regions.len()
-    );
+    eprintln!("write: {total} bytes in {} region(s)", regions.len());
     let mut loader = session.target().flash_loader();
     for (a, d) in regions {
         eprintln!(
@@ -1760,8 +1775,9 @@ fn main() -> Result<()> {
             o.verify = true;
             let (progress, stats) = write_progress(file_size);
             o.progress = Some(progress);
-            download_file_with_options(&mut session, file, fmt, o)
-                .with_context(|| format!("flash programming failed ({})", write_stats_text(&stats)))?;
+            download_file_with_options(&mut session, file, fmt, o).with_context(|| {
+                format!("flash programming failed ({})", write_stats_text(&stats))
+            })?;
             if *run {
                 session.core(0)?.reset()?;
             }
@@ -1783,7 +1799,15 @@ fn main() -> Result<()> {
             };
             println!(
                 "{}",
-                edit_flash(&mut session, *addr, &bytes, !*no_backup, *run, *dry_run, false)?
+                edit_flash(
+                    &mut session,
+                    *addr,
+                    &bytes,
+                    !*no_backup,
+                    *run,
+                    *dry_run,
+                    false
+                )?
             );
             return Ok(());
         }
@@ -2023,10 +2047,7 @@ mod tests {
         let a = clone_safe_alias("STM32F030C8Tx").expect("STM32 alias");
         assert_eq!(a, "SWD_STM32F030C8Tx");
         let t = probe_rs::config::get_target_by_name(&a).expect("alias resolves");
-        assert!(t
-            .flash_algorithms
-            .iter()
-            .any(|f| f.name == "stm32f0xx_64"));
+        assert!(t.flash_algorithms.iter().any(|f| f.name == "stm32f0xx_64"));
         assert!(t.memory_map.iter().any(|m| m.contains(0x0800_0000)));
         assert!(format!("{:?}", t.debug_sequence).contains("DefaultArmSequence"));
         assert!(clone_safe_alias("Cortex-M0+").is_none());
