@@ -107,14 +107,17 @@ fn open_browser(url: &str) {
     }
 }
 
-pub fn run(port: u16, no_browser: bool, default_chip: &str) -> Result<()> {
+pub fn run(port: u16, no_browser: bool, default_chip: &str, default_speed: u32) -> Result<()> {
     let server = Server::http(("127.0.0.1", port))
         .map_err(|e| anyhow!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     let tok = token();
-    let url = format!(
+    let mut url = format!(
         "http://127.0.0.1:{port}/?t={tok}&chip={}",
         default_chip.replace('+', "%2B")
     );
+    if default_speed > 0 {
+        url.push_str(&format!("&speed={default_speed}"));
+    }
     println!("swdpoke GUI running at:\n  {url}\nPress Ctrl+C to quit.");
     if !no_browser {
         open_browser(&url);

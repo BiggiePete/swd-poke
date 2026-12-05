@@ -164,6 +164,7 @@ async function probes(){const l=await api('/api/probes');const s=$('probe');s.in
   l.forEach(p=>s.add(new Option(p.name,p.index)));if(!l.length)s.add(new Option('no probe found',''))}
 $('rprobe').onclick=go(probes);
 $('chip').value=P.get('chip')||'Cortex-M0+';
+if(P.get('speed'))$('speed').value=P.get('speed');
 $('yaml').onclick=()=>$('yamlf').click();
 $('yamlf').onchange=go(async()=>{const f=$('yamlf').files[0];if(!f)return;await api('/api/chipfile',{},await f.arrayBuffer());log('loaded chip file '+f.name+' - now type its chip name','o');loadChips()});
 $('conn').onclick=go(async()=>{

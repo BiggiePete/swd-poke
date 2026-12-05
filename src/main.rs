@@ -1641,7 +1641,7 @@ fn main() -> Result<()> {
         if let Some(f) = &cli.chip_file {
             load_chip_file(f)?;
         }
-        return gui::run(*port, *no_browser, &cli.chip);
+        return gui::run(*port, *no_browser, &cli.chip, cli.speed);
     }
     let mut session = open(&cli)?;
 
