@@ -8,7 +8,7 @@
 # through OPTKEYR +0x08, which leaves main flash LOCKED - erase/program are
 # then silently ignored (no BSY, no error flag), which is why erased/programmed
 # bytes were reported but the flash never changed. Verify with
-# lashtest 0x0800C000 before touching the image.
+# lashtest 0x0800C000 before touching the image.
 name: TM32F01765P6_VENDOR
 generated_from_pack: false
 pack_file_release: "recovered from dump_08000000_10000.bin"

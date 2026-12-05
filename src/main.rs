@@ -1614,4 +1614,63 @@ mod tests {
             assert!(format!("{:?}", t.debug_sequence).contains("DefaultArmSequence"));
         }
     }
+
+    /// Every chip file in targets/ must parse cleanly: no control characters
+    /// (bit by a real one: a form feed sneaked into a comment and made the
+    /// GUI's chip-file loader fail with "control characters are not allowed"),
+    /// the embedded flash algorithm base64 must decode, entry points must sit
+    /// inside the blob, and probe-rs must accept the whole description.
+    #[test]
+    fn chip_files_in_targets_are_loadable() {
+        for entry in std::fs::read_dir("targets")
+            .expect("the targets/ directory should exist next to the crate")
+        {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                continue;
+            }
+            let name = format!("{}", path.display());
+            let data = std::fs::read(&path).unwrap();
+            // 1. rejects control characters and syntax errors (same
+            //    deserializer the chip-file loader goes through)
+            let yaml: serde_yaml::Value = serde_yaml::from_slice(&data)
+                .unwrap_or_else(|e| panic!("{name}: not valid YAML: {e}"));
+            // 2. the flash algorithm's instruction blob must be valid base64
+            let algs = yaml
+                .get("flash_algorithms")
+                .and_then(|v| v.as_sequence())
+                .cloned()
+                .unwrap_or_default();
+            assert!(!algs.is_empty(), "{name}: no flash algorithm defined");
+            for alg in &algs {
+                let alg_name = alg
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let b64 = alg
+                    .get("instructions")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_else(|| panic!("{name}: algorithm {alg_name} has no instructions"));
+                let blob = base64::decode(b64)
+                    .unwrap_or_else(|e| panic!("{name}: algorithm {alg_name}: bad base64: {e}"));
+                assert!(!blob.is_empty(), "{name}: algorithm {alg_name} blob empty");
+                // 3. the program entry points must point into the blob
+                for field in ["pc_init", "pc_uninit", "pc_program_page", "pc_erase_sector"] {
+                    let pc = alg
+                        .get(field)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| panic!("{name}: algorithm {alg_name} missing {field}"));
+                    assert!(
+                        pc < blob.len() as u64,
+                        "{name}: algorithm {alg_name}: {field} ({pc:#x}) outside the {:#x}-byte blob",
+                        blob.len()
+                    );
+                }
+            }
+            // 4. probe-rs itself must accept the description
+            probe_rs::config::add_target_from_yaml(data.as_slice())
+                .unwrap_or_else(|e| panic!("{name}: probe-rs rejected the target: {e}"));
+        }
+    }
 }
