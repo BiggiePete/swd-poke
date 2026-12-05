@@ -989,18 +989,6 @@ pub(crate) fn flash_status_report(session: &mut Session) -> String {
     if sr & 0x14 != 0 {
         out.push_str("  >>> the flash controller reports an ERROR state: the last operation failed.");
     }
-    // watchdog presence check (read-only, harmless): unmapped reads as 0
-    let ikr = core.read_word_32(0x4000_3000).unwrap_or(0);
-    let ipr = core.read_word_32(0x4000_3004).unwrap_or(0xFFFF);
-    let irlr = core.read_word_32(0x4000_3008).unwrap_or(0);
-    if ikr == 0 && ipr <= 7 && irlr > 0 && irlr <= 0xFFF {
-        let lsi_hz = 32_000.0f64;
-        let presc = 4u64 << ipr;
-        let period = irlr as f64 * presc as f64 / lsi_hz;
-        out.push_str(&format!(
-            "; IWDG @0x40003000: PR={ipr} RLR={irlr:#x} (period ~{period:.1} s if LSI is 32 kHz)"
-        ));
-    }
     out
 }
 
@@ -1342,55 +1330,18 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
     Ok(())
 }
 
-/// Make the chip safe to debug — and do it without touching any address that
-/// might be unmapped on this die, because a write to unmapped APB space
-/// stalls the bus and wedges the link (the ~1 s "connects then dies" symptom
-/// came from exactly that).
+/// Intentionally a NO-OP.
 ///
-/// What we do: freeze the watchdogs while the core is halted and keep the
-/// debug interface alive in low-power states, via DBGMCU (0xE0001000) — the
-/// thing the STM32 debug sequences do and the generic sequence we run does
-/// not. Every write is gated behind a successful read of the same register.
-/// We deliberately do NOT write the IWDG registers: the G05x address
-/// (0x40003000) is not proven to exist on this part.
-pub(crate) fn defuse_watchdog(session: &mut Session) {
-    let Ok(mut core) = session.core(0) else {
-        return;
-    };
-    // DBGMCU_IDCODE first; if the block is absent, do nothing at all.
-    if core.read_word_32(0xE000_1000).is_ok() {
-        // DBGMCU_CR: DBG_SLEEP | DBG_STOP | DBG_STANDBY (clocks stay alive)
-        if core.read_word_32(0xE000_1004).is_ok() {
-            if let Ok(cr) = core.read_word_32(0xE000_1004) {
-                let _ = core.write_word_32(0xE000_1004, cr | 0x0000_0007);
-            }
-        }
-        // DBGMCU_APB1FZ: freeze WWDG + IWDG on halt. Bit layouts differ
-        // between families (F0/G0: bits 0/1, F1: bits 8/9); setting both is
-        // harmless and the extra bits only freeze timers while debugging.
-        if core.read_word_32(0xE000_1008).is_ok() {
-            if let Ok(fz) = core.read_word_32(0xE000_1008) {
-                let _ = core.write_word_32(0xE000_1008, fz | 0x0000_0303);
-            }
-        }
-    }
-    // IWDG: only touch it if it plausibly exists here — unmapped addresses
-    // read as 0, a real IWDG reads KR=0, PR<=7, RLR>0.
-    let kr = core.read_word_32(0x4000_3000).unwrap_or(0);
-    let pr = core.read_word_32(0x4000_3004).unwrap_or(0xFFFF);
-    let rlr = core.read_word_32(0x4000_3008).unwrap_or(0);
-    if kr == 0 && pr <= 7 && rlr > 0 && rlr <= 0xFFF {
-        eprintln!(
-            "  watchdog: IWDG found @0x40003000 (PR={pr} RLR={rlr:#x}); extending to ~33 s"
-        );
-        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // refresh (reload counter)
-        let _ = core.write_word_32(0x4000_3000, 0x0000_5555); // unlock PR/RLR
-        let _ = core.write_word_32(0x4000_3004, 6);          // PR: LSI/256
-        let _ = core.write_word_32(0x4000_3008, 0x0FFF);     // RLR: max
-        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // reload with new values
-        let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
-    }
-}
+/// This used to "defuse the watchdog" via DBGMCU (0xE0001000) and the IWDG
+/// (0x40003000). Both turned out to be hazards on this die: accessing either
+/// stalls the bus and wedges the link ~1 s after connect - the death started
+/// exactly when these accesses were added, in every variant (writes,
+/// read-gated writes, and even the IDCODE probe read). The vendor firmware
+/// contains no watchdog-feeding code at all (no 0xAAAA/0x5555/0xCCCC
+/// constants in the dump), so there is nothing to defuse. The real session
+/// killer was the firmware's ~13 s inactivity standby, which is defeated by
+/// keeping the core HALTED (a halted core cannot sleep).
+pub(crate) fn defuse_watchdog(_session: &mut Session) {}
 
 /// Halt the core and VERIFY it via DHCSR.S_HALT, retrying a few times. A
 /// silently-failed halt leaves the chip running, and the firmware's inactivity
