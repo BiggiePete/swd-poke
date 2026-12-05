@@ -24,6 +24,9 @@ OPTKEYR = 0x4001D008
 SR = 0x4001D00C
 CR = 0x4001D010
 AR = 0x4001D014
+IWDG_KR = 0x40003000
+IWDG_PR = 0x40003004
+IWDG_RLR = 0x40003008
 
 COND = {"eq": 0, "ne": 1, "cs": 2, "hs": 2}
 
@@ -208,6 +211,21 @@ def build():
     entries["Init"] = 0
     a.push(["r4", "lr"])
     a.cpsid_i()
+    # extend/defuse the independent watchdog like the vendor driver does:
+    # refresh, open the PR/RLR write window, then prescaler 256 + RLR 4095
+    # (~33 s at LSI/4). Harmless when the IWDG is not running.
+    a.ldr_lit(3, IWDG_KR)
+    a.ldr_lit(2, 0x0000AAAA)
+    a.str_off(2, 3)
+    a.ldr_lit(2, 0x00005555)
+    a.str_off(2, 3)
+    a.ldr_lit(3, IWDG_PR)
+    a.movs_i(2, 6)
+    a.str_off(2, 3)
+    a.ldr_lit(3, IWDG_RLR)
+    a.ldr_lit(2, 0x00000FFF)
+    a.str_off(2, 3)
+    # unlock flash: both key registers
     a.ldr_lit(3, KEYR)
     a.ldr_lit(2, 0x45670123)
     a.str_off(2, 3)

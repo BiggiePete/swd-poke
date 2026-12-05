@@ -3,22 +3,24 @@
 import base64
 import re
 
-blob = open("f017_f1.bin", "rb").read()
+from gen_f017_algo import build
+
+blob, entries = build()
 b64 = base64.b64encode(blob).decode()
 
 path = "./targets/TM32F01765P6_VENDOR.yaml"
 txt = open(path, encoding="utf-8").read()
 
 txt = re.sub(r"(?m)^  instructions: \S+$", "  instructions: " + b64, txt)
-for field, value in [
-    ("pc_init", "0x1"),
-    ("pc_uninit", "0x43"),
-    ("pc_program_page", "0xbd"),
-    ("pc_erase_sector", "0x51"),
-    ("pc_erase_all", "0x135"),
+for field, key in [
+    ("pc_init", "Init"),
+    ("pc_uninit", "UnInit"),
+    ("pc_program_page", "program_page"),
+    ("pc_erase_sector", "erase_sector"),
+    ("pc_erase_all", "erase_all"),
 ]:
-    txt = re.sub(rf"(?m)^  {field}: \S+$", f"  {field}: {value}", txt)
-txt = re.sub(r"(?m)^  data_section_offset: \S+$", "  data_section_offset: 0x178", txt)
+    txt = re.sub(rf"(?m)^  {field}: \S+$", f"  {field}: {entries[key] + 1:#x}", txt)
+txt = re.sub(r"(?m)^  data_section_offset: \S+$", f"  data_section_offset: {len(blob):#x}", txt)
 
 txt = txt.replace(
     """#   KEYR +0x04 (main unlock), OPTKEYR +0x08, SR +0x0C (bit0 busy, bit2/bit4

@@ -1116,18 +1116,25 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         Err(_) => out.push("  option area @0x1FFF0000 not readable on this part".into()),
     }
 
-    // 4. program one word, exactly like the vendor's word-program routine:
-    //    CR bit4 (0x10) -> store -> wait -> ack -> clear bit4. Fall back to
-    //    CR bit0 (classic F1 PG) so we learn which bit this die really wants.
-    let word: u32 = 0x5AA5_5AA5;
-    for pg in [0x10u32, 0x01u32] {
+    // 4. program one word, exactly like the F1 word program:
+    //    CR bit0 (PG, confirmed live) -> store -> wait -> ack -> clear.
+    //    Fallback: bit4. A cell that ALREADY holds the test word is not proof,
+    //    so pick a test word that differs from the current cell content.
+    let mut word = 0x5AA5_5AA5u32;
+    for pg in [0x01u32, 0x10u32] {
+        let mut pre = [0u8; 16];
+        core.read_8(addr, &mut pre)?;
+        let before = u32::from_le_bytes([pre[0], pre[1], pre[2], pre[3]]);
+        if before == word {
+            word = !word; // cell already holds the test value: use the inverse
+        }
         let cur = core.read_word_32(SR)?;
         core.write_word_32(SR, cur | 0x20)?; // clear pending EOP/failure states
         let cr = core.read_word_32(CR)?;
         core.write_word_32(CR, cr | pg)?;
         core.write_word_32(addr, word)?;
         out.push(format!(
-            "  program started (CR |= {pg:#04x}, word {word:08x} -> {addr:#010x})"
+            "  program started (CR |= {pg:#04x}, cell was {before:08x}, writing {word:08x} -> {addr:#010x})"
         ));
         for _ in 0..100_000 {
             sr = core.read_word_32(SR)?;
@@ -1144,17 +1151,19 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         let mut back = [0u8; 16];
         core.read_8(addr, &mut back)?;
         let got = u32::from_le_bytes([back[0], back[1], back[2], back[3]]);
-        if got == word {
+        if got == word && before != word {
             out.push(format!(
-                "  readback: {got:08x} = programmed word OK (CR bit {pg:#04x} is the program bit)"
+                "  readback: {before:08x} -> {got:08x} = programmed word OK (CR bit {pg:#04x} is the program bit)"
             ));
             push_hex_lines(&mut out, addr, &back);
             break;
         }
         out.push(format!(
-            "  readback: {got:08x} >>> DID NOT STICK with CR bit {pg:#04x}{}",
+            "  readback: {before:08x} -> {got:08x} >>> DID NOT STICK with CR bit {pg:#04x}{}",
             if sr & 0x14 != 0 {
                 " (controller flagged a failure state: probably write-protected or not erased)"
+            } else if got == word {
+                " (cell already held the test word - this attempt proves nothing)"
             } else {
                 ""
             }
