@@ -1329,17 +1329,41 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
     Ok(())
 }
 
-/// Extend/defuse the independent watchdog right after halting: the vendor's
-/// own flash driver does this in its Init (prescaler 256 + RLR 4095 = ~33 s).
-/// Harmless when the IWDG is not running; buys the whole flash session time.
+/// Make the chip safe to debug: freeze the watchdogs while the core is
+/// halted and keep the debug interface alive in low-power states.
+///
+/// This is what probe-rs' STM32-specific debug sequences normally do, but we
+/// run the GENERIC sequence on this clone (the STM32 one wedges cheap
+/// probes), which leaves the watchdogs live: connect-halt then dies ~1 s
+/// later when the firmware's watchdog expires. Three layers:
+///   1. DBGMCU (0xE0001000): clocks stay on in sleep/stop/standby, and
+///      WWDG/IWDG freeze while halted (both F0/G0 bit layout and F1 layout).
+///   2. IWDG (0x40003000): extend the timeout to ~33 s, like the vendor's
+///      own flash driver does in its Init. Harmless when not running.
 pub(crate) fn defuse_watchdog(session: &mut Session) {
     let Ok(mut core) = session.core(0) else {
         return;
     };
-    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA); // IWDG KR: refresh
-    let _ = core.write_word_32(0x4000_3000, 0x0000_5555); // KR: unlock PR/RLR
-    let _ = core.write_word_32(0x4000_3004, 6);          // PR: LSI/256
-    let _ = core.write_word_32(0x4000_3008, 0x0FFF);     // RLR: ~33 s
+    // Probe DBGMCU first: a write to a truly unmapped debug address could
+    // stall the bus, a read failure is harmless.
+    if core.read_word_32(0xE000_1000).is_ok() {
+        // DBGMCU_CR: DBG_SLEEP | DBG_STOP | DBG_STANDBY
+        if let Ok(cr) = core.read_word_32(0xE000_1004) {
+            let _ = core.write_word_32(0xE000_1004, cr | 0x0000_0007);
+        }
+        // DBGMCU_APB1FZ: freeze WWDG + IWDG on halt. Bit layouts differ
+        // between families (F0/G0: bits 0/1, F1: bits 8/9); setting both is
+        // harmless and the extra bits only freeze timers while debugging.
+        if let Ok(fz) = core.read_word_32(0xE000_1008) {
+            let _ = core.write_word_32(0xE000_1008, fz | 0x0000_0303);
+        }
+    }
+    // IWDG: refresh, unlock PR/RLR, prescaler 256, RLR 4095 (~33 s), refresh.
+    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
+    let _ = core.write_word_32(0x4000_3000, 0x0000_5555);
+    let _ = core.write_word_32(0x4000_3004, 6);
+    let _ = core.write_word_32(0x4000_3008, 0x0FFF);
+    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
 }
 
 fn fl_unlock(core: &mut probe_rs::Core) -> Result<()> {
