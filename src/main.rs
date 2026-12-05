@@ -1032,44 +1032,52 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         }
     ));
 
-    // 2. erase one page: PER -> AR -> STRT, exactly like the algorithm/vendor
-    let cr = core.read_word_32(CR)?;
-    core.write_word_32(CR, cr | 0x20)?;
-    core.write_word_32(AR, addr as u32)?;
-    let cr = core.read_word_32(CR)?;
-    core.write_word_32(CR, cr | 0x40)?;
-    out.push("  erase started (PER, AR, STRT)".into());
-    let mut sr = 0;
-    for _ in 0..100_000 {
-        sr = core.read_word_32(SR)?;
-        if sr & 1 == 0 {
+    // 2. erase one page - try the F1 page-erase bit (0x02) first, then the
+    //    0x20 variant; report which one gives a clean, fully-erased page.
+    let mut sr = 0u32;
+    let mut clean_erase_bit = 0u32;
+    for per in [0x02u32, 0x20u32] {
+        let cur = core.read_word_32(SR)?;
+        core.write_word_32(SR, cur | 0x20)?; // clear pending EOP/failure states
+        let cr = core.read_word_32(CR)?;
+        core.write_word_32(CR, cr | per)?;
+        core.write_word_32(AR, addr as u32)?;
+        let cr = core.read_word_32(CR)?;
+        core.write_word_32(CR, cr | 0x40)?;
+        out.push(format!("  erase started (CR |= {per:#04x}, AR, STRT)"));
+        for _ in 0..100_000 {
+            sr = core.read_word_32(SR)?;
+            if sr & 1 == 0 {
+                break;
+            }
+        }
+        let cr = core.read_word_32(CR)?;
+        out.push(status_line(&format!("after erase op (bit {per:#04x})"), sr, cr));
+        core.write_word_32(SR, sr | 0x20)?; // ack EOP
+        let cr = core.read_word_32(CR)?;
+        core.write_word_32(CR, cr & !per)?;
+        if sr & 0x01 != 0 {
+            out.push("  >>> BUSY stuck set for the whole poll window".into());
+            continue;
+        }
+        let mut page = [0u8; 64];
+        core.read_8(addr, &mut page)?;
+        let ff = page.chunks(4).filter(|w| w.iter().all(|&b| b == 0xFF)).count();
+        out.push(format!(
+            "  readback: {ff}/{} words erased (0xFF)",
+            page.len() / 4
+        ));
+        push_hex_lines(&mut out, addr, &page);
+        if ff == page.len() / 4 && sr & 0x14 == 0 {
+            out.push(format!(
+                "  >>> CLEAN ERASE with CR bit {per:#04x} - that is this die's page-erase bit"
+            ));
+            clean_erase_bit = per;
             break;
         }
     }
-    let cr = core.read_word_32(CR)?;
-    out.push(status_line("after erase op", sr, cr));
-    if sr & 0x01 != 0 {
-        out.push("  >>> erase never finished: BUSY stuck set for the whole poll window".into());
-        return Ok(out);
-    }
-    core.write_word_32(SR, sr | 0x20)?; // clear EOP like the vendor does
-    let cr = core.read_word_32(CR)?;
-    core.write_word_32(CR, cr & !0x02)?;
-
-    // 3. read the page back: are the cells really 0xFF now?
-    let mut page = [0u8; 64];
-    core.read_8(addr, &mut page)?;
-    let ff_words = page.chunks(4).filter(|w| w.iter().all(|&b| b == 0xFF)).count();
-    out.push(format!(
-        "  readback of {addr:#010x}: {ff_words}/{} words erased (0xFF)",
-        page.len() / 4
-    ));
-    push_hex_lines(&mut out, addr, &page);
-    if ff_words == 0 {
-        out.push(
-            "  >>> NOTHING erased: the erase was silently ignored (locked?) or the address is wrong"
-                .into(),
-        );
+    if clean_erase_bit == 0 {
+        out.push("  >>> NO erase variant produced a clean page (see the states above)".into());
     }
 
     // 3b. dump the controller's own registers - option/WRP registers often live here
