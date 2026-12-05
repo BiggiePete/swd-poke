@@ -44,6 +44,7 @@ td input{width:110px}
 </style></head><body>
 <header>
   <label>Probe</label><select id="probe"></select><button id="rprobe" title="Rescan probes">&#8635;</button>
+  <label title="SWD clock in kHz. Higher = faster flash writes; leave empty for the probe default. If the link gets flaky, lower it.">SWD kHz</label><input id="speed" class="mono" size="6" placeholder="e.g. 4000">
   <label>Chip</label><input id="chip" list="chips" size="22" placeholder="Cortex-M0+  or  STM32F401RETx">
   <datalist id="chips"></datalist>
   <label><input type="checkbox" id="ur"> connect under reset</label>
@@ -167,7 +168,7 @@ $('yaml').onclick=()=>$('yamlf').click();
 $('yamlf').onchange=go(async()=>{const f=$('yamlf').files[0];if(!f)return;await api('/api/chipfile',{},await f.arrayBuffer());log('loaded chip file '+f.name+' - now type its chip name','o');loadChips()});
 $('conn').onclick=go(async()=>{
   if(connected){await api('/api/disconnect');setConn(false);log('disconnected');return}
-  await api('/api/connect',{probe:$('probe').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0});
+  await api('/api/connect',{probe:$('probe').value,speed:$('speed').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0});
   log('connected to '+$('chip').value,'o');await refresh();
   if(isGeneric($('chip').value.trim())){try{await runDetect(true)}catch(e){}}});
 function setConn(c){connected=c;$('conn').textContent=c?'Disconnect':'Connect';$('conn').classList.toggle('p',!c);
@@ -305,7 +306,7 @@ $('f-sync').onclick=go(async()=>{
       if(!connected){
         log('sync: reconnecting (attempt '+(i+1)+'/'+tries+')...','i');
         $('pill').textContent='reconnecting...';
-        await api('/api/connect',{probe:$('probe').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0,tries:40,halt:1});
+        await api('/api/connect',{probe:$('probe').value,speed:$('speed').value,chip:$('chip').value.trim(),under_reset:$('ur').checked?1:0,tries:40,halt:1});
         info=null;setConn(true);log('reconnected - core halted','o');
       }
       return await withFile('/api/sync',{});

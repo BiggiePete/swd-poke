@@ -258,6 +258,9 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 tries,
                 0,
                 flag("halt"),
+                q.get("speed")
+                    .and_then(|p| parse_num(p).ok())
+                    .unwrap_or(0) as u32,
                 None,
             ) {
                 Ok((mut s, n, halted)) => {
@@ -610,7 +613,7 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 let old = read_mem(s, a, body.len() as u64)?;
                 msg = format!(" Backup: {}.", save_backup(a, &old)?);
             }
-            write_regions(s, &[(a, &body)], flag("run"), flag("loader"))?;
+            write_regions(s, &[(a, &body)], flag("run"), flag("loader"), flag("block"))?;
             Ok(Reply::Json(
                 json!({ "message": format!("patched {} bytes at {a:#x}, verified.{msg}", body.len()) }),
             ))
@@ -647,7 +650,7 @@ fn handle(st: &mut State, path: &str, q: &HashMap<String, String>, body: Vec<u8>
                 .iter()
                 .map(|(x, y)| (a + *x as u64, &body[*x..*y]))
                 .collect();
-            write_regions(s, &parts, flag("run"), flag("loader"))?;
+            write_regions(s, &parts, flag("run"), flag("loader"), flag("block"))?;
             Ok(Reply::Json(
                 json!({ "regions": list, "message": format!("wrote {} region(s), {total} bytes, verified.{extra}", regs.len()) }),
             ))

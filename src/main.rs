@@ -42,6 +42,10 @@ struct Cli {
     /// Halt the core as soon as the connection succeeds (stops firmware from disabling SWD or sleeping)
     #[arg(long, global = true)]
     halt_on_connect: bool,
+    /// SWD clock in kHz (e.g. 2000/4000/6000). 0 = probe default (CMSIS-DAP: 1 MHz).
+    /// A higher clock makes the word-by-word flash writes fit the ~13 s window.
+    #[arg(long, global = true, default_value_t = 0)]
+    speed: u32,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -162,6 +166,9 @@ enum Cmd {
         /// Use the probe-rs flash loader instead of direct controller writes
         #[arg(long)]
         loader: bool,
+        /// Program with a single AHB block write per page (may fault on this die)
+        #[arg(long)]
+        block: bool,
         #[arg(long)]
         run: bool,
     },
@@ -184,6 +191,11 @@ enum Cmd {
         /// power cycle after every attempt)
         #[arg(long)]
         loader: bool,
+        /// Program pages with a single AHB block write (much faster, but this
+        /// die faults writes issued while the flash is busy, so the default is
+        /// word-by-word)
+        #[arg(long)]
+        block: bool,
         #[arg(long)]
         run: bool,
     },
@@ -235,6 +247,7 @@ fn open(cli: &Cli) -> Result<Session> {
         tries,
         cli.retry_delay,
         cli.halt_on_connect || tries > 1,
+        cli.speed,
         Some(&mut show),
     )?;
     if tries > 1 {
@@ -265,6 +278,7 @@ pub(crate) fn open_session_retry(
     tries: u32,
     delay_ms: u64,
     halt: bool,
+    speed_khz: u32,
     mut progress: Option<&mut dyn FnMut(u32)>,
 ) -> Result<(Session, u32, bool)> {
     let probes = Lister::new().list_all();
@@ -299,7 +313,12 @@ pub(crate) fn open_session_retry(
                 let name = chip.clone();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> Result<(Session, bool)> {
-                        let probe = info.open()?;
+                        let mut probe = info.open()?;
+                        // SWD clock (kHz). 0 = probe default (CMSIS-DAP: 1 MHz).
+                        // Set before attach so the whole session uses it.
+                        if speed_khz > 0 {
+                            probe.set_speed(speed_khz)?;
+                        }
                         let mut s = if under_reset {
                             probe.attach_under_reset(name.clone(), Permissions::default())?
                         } else {
@@ -689,7 +708,7 @@ pub(crate) fn edit_flash(
     if backup {
         note = format!(" Backup: {}.", save_backup(ws, &win)?);
     }
-    write_regions(session, &[(addr, data)], run, use_loader)?;
+    write_regions(session, &[(addr, data)], run, use_loader, false)?;
     Ok(format!("wrote {plan}. Verified.{note}"))
 }
 
@@ -1191,11 +1210,12 @@ pub(crate) fn write_regions(
     regions: &[(u64, &[u8])],
     run: bool,
     use_loader: bool,
+    block_program: bool,
 ) -> Result<()> {
     if use_loader {
         return write_regions_loader(session, regions, run);
     }
-    write_regions_direct(session, regions)?;
+    write_regions_direct(session, regions, block_program)?;
     if run {
         session.core(0)?.reset()?;
     }
@@ -1208,7 +1228,11 @@ pub(crate) fn write_regions(
 /// survives and a failure does not wedge the target into a power-cycle-only
 /// state. Failures leave the device readable; re-running the same write
 /// resumes (already-correct pages are detected and skipped).
-pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]) -> Result<()> {
+pub(crate) fn write_regions_direct(
+    session: &mut Session,
+    parts: &[(u64, &[u8])],
+    block_program: bool,
+) -> Result<()> {
     use std::collections::BTreeMap;
 
     let total: u64 = parts.iter().map(|(_, d)| d.len() as u64).sum();
@@ -1305,7 +1329,7 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
         }
         fl_erase_page(&mut core, ps, page)
             .with_context(|| format!("erasing page {ps:#010x}"))?;
-        let mut block = true;
+        let mut block = block_program;
         loop {
             fl_program_page(&mut core, ps, &pd, block)
                 .with_context(|| format!("programming page {ps:#010x}"))?;
@@ -1768,6 +1792,7 @@ fn main() -> Result<()> {
             addr,
             no_backup,
             loader,
+            block,
             run,
         } => {
             let data = std::fs::read(file)?;
@@ -1776,7 +1801,7 @@ fn main() -> Result<()> {
                 let old = read_mem(&mut session, *addr, data.len() as u64)?;
                 save_backup(*addr, &old)?;
             }
-            write_regions(&mut session, &[(*addr, &data)], *run, *loader)?;
+            write_regions(&mut session, &[(*addr, &data)], *run, *loader, *block)?;
             println!(
                 "patched {} bytes at {:#x} (sector neighbours preserved, verified)",
                 data.len(),
@@ -1791,6 +1816,7 @@ fn main() -> Result<()> {
             dry_run,
             no_backup,
             loader,
+            block,
             run,
         } => {
             let new = std::fs::read(file)?;
@@ -1826,7 +1852,7 @@ fn main() -> Result<()> {
                 .iter()
                 .map(|(s, e)| (addr + *s as u64, &new[*s..*e]))
                 .collect();
-            write_regions(&mut session, &parts, *run, *loader)?;
+            write_regions(&mut session, &parts, *run, *loader, *block)?;
             println!("done, verified");
             return Ok(());
         }
