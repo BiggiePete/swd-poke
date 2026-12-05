@@ -1297,7 +1297,7 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
             done += 1;
             continue;
         }
-        fl_erase_page(&mut core, ps)
+        fl_erase_page(&mut core, ps, page)
             .with_context(|| format!("erasing page {ps:#010x}"))?;
         fl_program_page(&mut core, ps, &pd)
             .with_context(|| format!("programming page {ps:#010x}"))?;
@@ -1376,22 +1376,54 @@ fn fl_wait_ready(core: &mut probe_rs::Core, what: &str) -> Result<u32> {
     bail!("{what}: flash stayed BUSY the whole poll window (SR={last:08x})")
 }
 
-fn fl_erase_page(core: &mut probe_rs::Core, addr: u64) -> Result<()> {
-    fl_unlock(core)?;
-    let cr = core.read_word_32(0x4001_D010)?;
-    core.write_word_32(0x4001_D010, (cr & !0x23) | 0x02)?; // PER, clear PG/OPTER
-    core.write_word_32(0x4001_D014, addr as u32)?;         // AR = page address
-    let cr = core.read_word_32(0x4001_D010)?;
-    core.write_word_32(0x4001_D010, cr | 0x40)?;           // STRT
-    let sr = fl_wait_ready(core, "page erase")?;
-    if sr & 0x14 != 0 {
-        bail!("flash failure state SR={sr:08x} (bit2/bit4): erase rejected");
+fn fl_erase_page(core: &mut probe_rs::Core, addr: u64, size: u64) -> Result<()> {
+    // The die's real erase granularity is 512 B (a "1 KB page" erase only
+    // cleans the first half - the sync failure at 0x0800AA00 proved it), so
+    // erase in verified 512 B steps. On a true 1 KB-page die the second step
+    // is a harmless re-erase of an already-erased half.
+    const STEP: u64 = 0x200;
+    let mut a = addr;
+    while a < addr + size {
+        let mut attempt = 0;
+        loop {
+            fl_unlock(core)?;
+            let cr = core.read_word_32(0x4001_D010)?;
+            core.write_word_32(0x4001_D010, (cr & !0x23) | 0x02)?; // PER, clear PG/OPTER
+            core.write_word_32(0x4001_D014, a as u32)?;           // AR = step address
+            let cr = core.read_word_32(0x4001_D010)?;
+            core.write_word_32(0x4001_D010, cr | 0x40)?;          // STRT
+            let sr = fl_wait_ready(core, "page erase")?;
+            if sr & 0x14 != 0 {
+                bail!("erase at {a:#010x} rejected: flash failure state SR={sr:08x}");
+            }
+            if sr & 0x20 != 0 {
+                core.write_word_32(0x4001_D00C, sr)?;             // ack EOP (w1c)
+            }
+            let cr = core.read_word_32(0x4001_D010)?;
+            core.write_word_32(0x4001_D010, cr & !0x02)?;         // CR &= ~PER
+
+            // verify this step came out clean; a torn/damaged page can read
+            // back non-FF after one erase pass, so retry before giving up
+            let mut chk = vec![0u8; STEP as usize];
+            core.read_8(a, &mut chk)
+                .with_context(|| format!("erase verify read at {a:#010x}"))?;
+            if chk.iter().all(|&b| b == 0xFF) {
+                break;
+            }
+            attempt += 1;
+            let first_dirty = chk.iter().position(|&b| b != 0xFF).unwrap_or(0);
+            if attempt >= 3 {
+                bail!(
+                    "erase at {a:#010x} still not clean after 3 passes (first non-FF byte at step offset {first_dirty:#x}); \
+                     the cells may be damaged from earlier interrupted erases"
+                );
+            }
+            eprintln!(
+                "  direct: erase step {a:#010x} not clean (first non-FF at +{first_dirty:#x}), retrying ({attempt}/3)"
+            );
+        }
+        a += STEP;
     }
-    if sr & 0x20 != 0 {
-        core.write_word_32(0x4001_D00C, sr)?;              // ack EOP (w1c)
-    }
-    let cr = core.read_word_32(0x4001_D010)?;
-    core.write_word_32(0x4001_D010, cr & !0x02)?;          // CR &= ~PER
     Ok(())
 }
 
