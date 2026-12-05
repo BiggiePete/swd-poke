@@ -1072,35 +1072,76 @@ pub(crate) fn flash_test(session: &mut Session, addr: u64) -> Result<Vec<String>
         );
     }
 
-    // 4. program one word: PG -> store -> wait, like the algorithm/vendor
+    // 3b. dump the controller's own registers - option/WRP registers often live here
+    out.push("  flash controller register block (non-zero words):".into());
+    let mut a = 0x4001_D000u64;
+    while a < 0x4001_D080 {
+        match core.read_word_32(a) {
+            Ok(v) if v != 0 => out.push(format!("    {a:#010x}: {v:08x}")),
+            Ok(_) => {}
+            Err(e) => {
+                out.push(format!("    (stopped at {a:#010x}: {e})"));
+                break;
+            }
+        }
+        a += 4;
+    }
+
+    // 3c. F1-style option bytes in the information block
+    let mut ob = [0u8; 32];
+    match core.read_8(0x1FFF_F800, &mut ob) {
+        Ok(_) => {
+            out.push("  option bytes @0x1FFFF800 (RDP/USER/DATA/WRP0/WRP1 + complements):".into());
+            push_hex_lines(&mut out, 0x1FFF_F800, &ob);
+        }
+        Err(_) => out.push("  option bytes @0x1FFFF800 not readable on this part".into()),
+    }
+
+    // 4. program one word, exactly like the vendor's word-program routine:
+    //    CR bit4 (0x10) -> store -> wait -> ack -> clear bit4. Fall back to
+    //    CR bit0 (classic F1 PG) so we learn which bit this die really wants.
     let word: u32 = 0x5AA5_5AA5;
-    let cr = core.read_word_32(CR)?;
-    core.write_word_32(CR, cr | 0x01)?;
-    core.write_word_32(addr, word)?;
-    out.push(format!(
-        "  program started (PG, word {word:08x} written to {addr:#010x})"
-    ));
-    for _ in 0..100_000 {
-        sr = core.read_word_32(SR)?;
-        if sr & 1 == 0 {
+    for pg in [0x10u32, 0x01u32] {
+        let cur = core.read_word_32(SR)?;
+        core.write_word_32(SR, cur | 0x20)?; // clear pending EOP/failure states
+        let cr = core.read_word_32(CR)?;
+        core.write_word_32(CR, cr | pg)?;
+        core.write_word_32(addr, word)?;
+        out.push(format!(
+            "  program started (CR |= {pg:#04x}, word {word:08x} -> {addr:#010x})"
+        ));
+        for _ in 0..100_000 {
+            sr = core.read_word_32(SR)?;
+            if sr & 1 == 0 {
+                break;
+            }
+        }
+        let cr = core.read_word_32(CR)?;
+        out.push(status_line(&format!("after program op (bit {pg:#04x})"), sr, cr));
+        core.write_word_32(SR, sr | 0x20)?;
+        let cr = core.read_word_32(CR)?;
+        core.write_word_32(CR, cr & !pg)?;
+
+        let mut back = [0u8; 16];
+        core.read_8(addr, &mut back)?;
+        let got = u32::from_le_bytes([back[0], back[1], back[2], back[3]]);
+        if got == word {
+            out.push(format!(
+                "  readback: {got:08x} = programmed word OK (CR bit {pg:#04x} is the program bit)"
+            ));
+            push_hex_lines(&mut out, addr, &back);
             break;
         }
+        out.push(format!(
+            "  readback: {got:08x} >>> DID NOT STICK with CR bit {pg:#04x}{}",
+            if sr & 0x14 != 0 {
+                " (controller flagged a failure state: probably write-protected or not erased)"
+            } else {
+                ""
+            }
+        ));
+        push_hex_lines(&mut out, addr, &back);
     }
-    let cr = core.read_word_32(CR)?;
-    out.push(status_line("after program op", sr, cr));
-    core.write_word_32(SR, sr | 0x20)?;
-    let cr = core.read_word_32(CR)?;
-    core.write_word_32(CR, cr & !0x01)?;
-
-    // 5. read back
-    let mut back = [0u8; 16];
-    core.read_8(addr, &mut back)?;
-    let got = u32::from_le_bytes([back[0], back[1], back[2], back[3]]);
-    out.push(format!(
-        "  readback: {got:08x} {}",
-        if got == word { "= programmed word OK" } else { ">>> DID NOT STICK" }
-    ));
-    push_hex_lines(&mut out, addr, &back);
     Ok(out)
 }
 
