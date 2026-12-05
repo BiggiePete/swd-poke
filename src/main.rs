@@ -1290,10 +1290,6 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
     let mut done = 0usize;
     let n_pages = pages.len();
     for (ps, pd) in pages {
-        // keep the (defused) watchdog refreshed on long runs
-        if done % 8 == 0 {
-            let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
-        }
         // Resume friendliness: a page that already matches is left alone.
         core.read_8(ps, &mut dev).with_context(|| format!("read page {ps:#x}"))?;
         if dev == pd {
@@ -1329,41 +1325,38 @@ pub(crate) fn write_regions_direct(session: &mut Session, parts: &[(u64, &[u8])]
     Ok(())
 }
 
-/// Make the chip safe to debug: freeze the watchdogs while the core is
-/// halted and keep the debug interface alive in low-power states.
+/// Make the chip safe to debug — and do it without touching any address that
+/// might be unmapped on this die, because a write to unmapped APB space
+/// stalls the bus and wedges the link (the ~1 s "connects then dies" symptom
+/// came from exactly that).
 ///
-/// This is what probe-rs' STM32-specific debug sequences normally do, but we
-/// run the GENERIC sequence on this clone (the STM32 one wedges cheap
-/// probes), which leaves the watchdogs live: connect-halt then dies ~1 s
-/// later when the firmware's watchdog expires. Three layers:
-///   1. DBGMCU (0xE0001000): clocks stay on in sleep/stop/standby, and
-///      WWDG/IWDG freeze while halted (both F0/G0 bit layout and F1 layout).
-///   2. IWDG (0x40003000): extend the timeout to ~33 s, like the vendor's
-///      own flash driver does in its Init. Harmless when not running.
+/// What we do: freeze the watchdogs while the core is halted and keep the
+/// debug interface alive in low-power states, via DBGMCU (0xE0001000) — the
+/// thing the STM32 debug sequences do and the generic sequence we run does
+/// not. Every write is gated behind a successful read of the same register.
+/// We deliberately do NOT write the IWDG registers: the G05x address
+/// (0x40003000) is not proven to exist on this part.
 pub(crate) fn defuse_watchdog(session: &mut Session) {
     let Ok(mut core) = session.core(0) else {
         return;
     };
-    // Probe DBGMCU first: a write to a truly unmapped debug address could
-    // stall the bus, a read failure is harmless.
+    // DBGMCU_IDCODE first; if the block is absent, do nothing at all.
     if core.read_word_32(0xE000_1000).is_ok() {
-        // DBGMCU_CR: DBG_SLEEP | DBG_STOP | DBG_STANDBY
-        if let Ok(cr) = core.read_word_32(0xE000_1004) {
-            let _ = core.write_word_32(0xE000_1004, cr | 0x0000_0007);
+        // DBGMCU_CR: DBG_SLEEP | DBG_STOP | DBG_STANDBY (clocks stay alive)
+        if core.read_word_32(0xE000_1004).is_ok() {
+            if let Ok(cr) = core.read_word_32(0xE000_1004) {
+                let _ = core.write_word_32(0xE000_1004, cr | 0x0000_0007);
+            }
         }
         // DBGMCU_APB1FZ: freeze WWDG + IWDG on halt. Bit layouts differ
         // between families (F0/G0: bits 0/1, F1: bits 8/9); setting both is
         // harmless and the extra bits only freeze timers while debugging.
-        if let Ok(fz) = core.read_word_32(0xE000_1008) {
-            let _ = core.write_word_32(0xE000_1008, fz | 0x0000_0303);
+        if core.read_word_32(0xE000_1008).is_ok() {
+            if let Ok(fz) = core.read_word_32(0xE000_1008) {
+                let _ = core.write_word_32(0xE000_1008, fz | 0x0000_0303);
+            }
         }
     }
-    // IWDG: refresh, unlock PR/RLR, prescaler 256, RLR 4095 (~33 s), refresh.
-    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
-    let _ = core.write_word_32(0x4000_3000, 0x0000_5555);
-    let _ = core.write_word_32(0x4000_3004, 6);
-    let _ = core.write_word_32(0x4000_3008, 0x0FFF);
-    let _ = core.write_word_32(0x4000_3000, 0x0000_AAAA);
 }
 
 fn fl_unlock(core: &mut probe_rs::Core) -> Result<()> {

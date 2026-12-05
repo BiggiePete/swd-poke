@@ -211,20 +211,9 @@ def build():
     entries["Init"] = 0
     a.push(["r4", "lr"])
     a.cpsid_i()
-    # extend/defuse the independent watchdog like the vendor driver does:
-    # refresh, open the PR/RLR write window, then prescaler 256 + RLR 4095
-    # (~33 s at LSI/4). Harmless when the IWDG is not running.
-    a.ldr_lit(3, IWDG_KR)
-    a.ldr_lit(2, 0x0000AAAA)
-    a.str_off(2, 3)
-    a.ldr_lit(2, 0x00005555)
-    a.str_off(2, 3)
-    a.ldr_lit(3, IWDG_PR)
-    a.movs_i(2, 6)
-    a.str_off(2, 3)
-    a.ldr_lit(3, IWDG_RLR)
-    a.ldr_lit(2, 0x00000FFF)
-    a.str_off(2, 3)
+    # NOTE: no watchdog handling here. The G05x IWDG base (0x40003000) is not
+    # proven to exist on this die, and an AHB write to an unmapped address
+    # stalls the bus (the loader died with SwdApWait at Init because of it).
     # unlock flash: both key registers
     a.ldr_lit(3, KEYR)
     a.ldr_lit(2, 0x45670123)
