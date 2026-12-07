@@ -1627,6 +1627,17 @@ fn show_regs(core: &mut Core) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // Diagnostics: set RUST_LOG=probe_rs=debug to watch the full attach on the
+    // wire - SWD line reset, the JTAG->SWD 0xE79E switch, the DPIDR read, the
+    // debug-power-up handshake - and see exactly which step fails. Invaluable
+    // for comparing two programmers (e.g. the vendor's tool vs this firmware)
+    // on the same target.
+    if std::env::var_os("RUST_LOG").is_some() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .try_init();
+    }
     let cli = Cli::parse();
     if let Cmd::Probes = cli.cmd {
         for (i, p) in Lister::new().list_all().iter().enumerate() {
